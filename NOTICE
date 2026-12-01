@@ -1,3 +1,6 @@
+uci-go
+Copyright 2026 Brian Sterle
+
 uci-go generates Go code from the Universal Command and Control (C2) Interface
 (UCI) schema.
 
