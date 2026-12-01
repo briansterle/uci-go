@@ -1,0 +1,27 @@
+uci-go generates Go code from the Universal Command and Control (C2) Interface
+(UCI) schema.
+
+The UCI standard, schema, templates and supporting documents are government
+owned. They are maintained by the UCI Consortium, released by the United States
+Air Force, and published by Open Arsenal at:
+
+    https://github.com/open-arsenal/uci
+
+That repository is included here as a git submodule at third_party/uci. This
+project does not modify or redistribute its contents.
+
+The UCI release carries these statements:
+
+    Distribution Statement A. Approved for public release: distribution is
+    unlimited.
+
+    DISCLAIMER: The discussion of non-federal entities, methods, products, or
+    services does not imply any endorsement by the United States Government,
+    the Department of Defense, or the Department of the Air Force.
+
+    *** THIS IS NOT INTENDED FOR OPERATIONAL USE. ***
+    *** USE OF THE INFORMATION IN THIS DOCUMENT IS AT YOUR OWN RISK. ***
+
+uci-go is an independent project. It is not affiliated with or endorsed by the
+United States Government, the Department of Defense, the Department of the Air
+Force, the UCI Consortium, or Open Arsenal.

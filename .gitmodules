@@ -1,0 +1,4 @@
+[submodule "third_party/uci"]
+	path = third_party/uci
+	url = https://github.com/open-arsenal/uci.git
+	shallow = true

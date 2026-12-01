@@ -1,0 +1,221 @@
+package uci_test
+
+// Copied into a package generated for Entity, PositionReport and OpZone by
+// TestRoundTripSelectedMessages. SAMPLES points at the sample XML directory.
+
+import (
+	"encoding/xml"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"rt/uci"
+)
+
+func load(t *testing.T, file string) uci.Message {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(os.Getenv("SAMPLES"), file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := uci.DecodeMessage(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("sample does not validate: %v", err)
+	}
+	return m
+}
+
+func wantErr(t *testing.T, err error, path, msg string) {
+	t.Helper()
+	var ve *uci.ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("want ValidationError at %s, got %v", path, err)
+	}
+	if ve.Path != path || !strings.Contains(ve.Msg, msg) {
+		t.Fatalf("want %s: ...%s..., got %v", path, msg, err)
+	}
+}
+
+func TestDecodeDispatch(t *testing.T) {
+	m := load(t, "PositionReport-0.xml")
+	if _, ok := m.(*uci.PositionReport); !ok || m.MessageName() != "PositionReport" {
+		t.Fatalf("got %T", m)
+	}
+	if _, err := uci.DecodeMessage([]byte(`<PositionReport xmlns="urn:wrong"/>`)); err == nil {
+		t.Fatal("wrong namespace accepted")
+	}
+	if _, err := uci.DecodeMessage([]byte(`<Task xmlns="` + uci.Namespace + `"/>`)); err == nil {
+		t.Fatal("message outside the generated set accepted")
+	}
+}
+
+func TestInvalidEnum(t *testing.T) {
+	pr := load(t, "PositionReport-0.xml").(*uci.PositionReport)
+	pr.SecurityInformation.Classification = "BOGUS"
+	wantErr(t, pr.Validate(), "PositionReport.SecurityInformation.Classification", "not a valid ClassificationEnum")
+}
+
+func TestEnumConstants(t *testing.T) {
+	pr := load(t, "PositionReport-0.xml").(*uci.PositionReport)
+	pr.SecurityInformation.Classification = uci.ClassificationEnum_U
+	if err := pr.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPattern(t *testing.T) {
+	pr := load(t, "PositionReport-0.xml").(*uci.PositionReport)
+	pr.MessageData.SystemID.UUID = "not-a-uuid"
+	wantErr(t, pr.Validate(), "PositionReport.MessageData.SystemID.UUID", "must be 36")
+
+	// Right length, but version nibble 7 is outside the schema's [1-5].
+	pr.MessageData.SystemID.UUID = "6ba7b810-9dad-71d1-80b4-00c04fd430c8"
+	wantErr(t, pr.Validate(), "PositionReport.MessageData.SystemID.UUID", "does not match")
+
+	pr.MessageData.SystemID.UUID = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+	if err := pr.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestChoice(t *testing.T) {
+	pr := load(t, "PositionReport-0.xml").(*uci.PositionReport)
+	op := &pr.SecurityInformation.OwnerProducer[0]
+	gov := uci.OwnerProducerEnum_USA
+	sw := uci.NATO_SpecialWordsType("NATO:ABC")
+	op.GovernmentIdentifier, op.NATO_SpecialWord = &gov, &sw
+	wantErr(t, pr.Validate(), "PositionReport.SecurityInformation.OwnerProducer[0]", "exactly one of")
+
+	op.GovernmentIdentifier, op.NATO_SpecialWord = nil, nil
+	wantErr(t, pr.Validate(), "PositionReport.SecurityInformation.OwnerProducer[0]", "found 0")
+}
+
+func TestListBounds(t *testing.T) {
+	pr := load(t, "PositionReport-0.xml").(*uci.PositionReport)
+	pr.SecurityInformation.OwnerProducer = nil
+	wantErr(t, pr.Validate(), "PositionReport.SecurityInformation.OwnerProducer", "at least 1")
+}
+
+func TestNumericRange(t *testing.T) {
+	var v uci.DoubleNonNegativeType = -1
+	if v.Validate() == nil {
+		t.Fatal("negative value accepted")
+	}
+}
+
+type filterAreas struct {
+	XMLName xml.Name                               `xml:"W"`
+	Areas   []uci.Poly[uci.OpZoneFilterAreaPETValue] `xml:"FilterArea"`
+}
+
+func TestPolymorphicRoundTrip(t *testing.T) {
+	in := filterAreas{Areas: []uci.Poly[uci.OpZoneFilterAreaPETValue]{
+		uci.NewPoly[uci.OpZoneFilterAreaPETValue](&uci.TrackingOpZoneFilterAreaType{}),
+		uci.NewPoly[uci.OpZoneFilterAreaPETValue](&uci.MTI_OpZoneFilterAreaType{}),
+	}}
+	data, err := xml.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `xsi:type="uci:TrackingOpZoneFilterAreaType"`) {
+		t.Fatalf("missing xsi:type: %s", data)
+	}
+	var out filterAreas
+	if err := xml.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := out.Areas[0].Value.(*uci.TrackingOpZoneFilterAreaType); !ok {
+		t.Fatalf("area 0 decoded as %T", out.Areas[0].Value)
+	}
+	if _, ok := out.Areas[1].Value.(*uci.MTI_OpZoneFilterAreaType); !ok {
+		t.Fatalf("area 1 decoded as %T", out.Areas[1].Value)
+	}
+}
+
+func TestPolymorphicErrors(t *testing.T) {
+	abstract := filterAreas{Areas: []uci.Poly[uci.OpZoneFilterAreaPETValue]{
+		uci.NewPoly[uci.OpZoneFilterAreaPETValue](&uci.OpZoneFilterAreaPET{}),
+	}}
+	if _, err := xml.Marshal(abstract); err == nil {
+		t.Fatal("abstract value marshaled")
+	}
+	if err := abstract.Areas[0].Validate(); err == nil {
+		t.Fatal("abstract value validated")
+	}
+	var empty uci.Poly[uci.OpZoneFilterAreaPETValue]
+	if err := empty.Validate(); err == nil {
+		t.Fatal("nil value validated")
+	}
+
+	cases := map[string]string{
+		"missing xsi:type": `<W><FilterArea/></W>`,
+		"unknown type":     `<W><FilterArea xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="uci:NoSuchType"/></W>`,
+		"wrong family":     `<W><FilterArea xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="uci:Link16_DataLinkIdentifierType"/></W>`,
+	}
+	for name, doc := range cases {
+		var out filterAreas
+		if err := xml.Unmarshal([]byte(doc), &out); err == nil {
+			t.Errorf("%s: decoded without error", name)
+		}
+	}
+}
+
+// TestBuildPositionReport builds a message from scratch, the way an
+// application would. The harness checks the written XML with xmllint.
+func TestBuildPositionReport(t *testing.T) {
+	id := uci.SystemID_Type{ID_Type: uci.ID_Type{
+		UUID:             "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
+		DescriptiveLabel: uci.Ptr(uci.VisibleString256Type("Viper 1")),
+	}}
+	msg := &uci.PositionReport{}
+	msg.SecurityInformation = uci.SecurityInformationType{
+		Classification: uci.ClassificationEnum_U,
+		OwnerProducer: []uci.OwnerProducerChoiceType{
+			{GovernmentIdentifier: uci.Ptr(uci.OwnerProducerEnum_USA)},
+		},
+	}
+	msg.MessageHeader = uci.HeaderType{
+		SystemID:      id,
+		Timestamp:     "2026-12-01T12:00:00Z",
+		SchemaVersion: "002.6.0",
+		Mode:          uci.MessageModeEnum_LIVE,
+	}
+	msg.MessageData = uci.PositionReportMDT{
+		SystemID:               id,
+		Source:                 uci.SystemSourceEnum_ACTUAL,
+		CurrentOperatingDomain: uci.EnvironmentEnum_AIR,
+		InertialState: uci.InertialStateType{
+			Position: uci.Point4D_Type{
+				Latitude:  0.5934119,
+				Longitude: -2.0420352,
+				Altitude:  9144,
+				Timestamp: "2026-12-01T12:00:00Z",
+			},
+		},
+	}
+	if err := msg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := xml.MarshalIndent(msg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir := os.Getenv("HANDBUILT"); dir != "" {
+		if err := os.WriteFile(filepath.Join(dir, "PositionReport-handbuilt.xml"), append([]byte(xml.Header), data...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	back, err := uci.DecodeMessage(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := back.(*uci.PositionReport)
+	if got.MessageData.InertialState.Position.Altitude != 9144 || *got.MessageHeader.SystemID.DescriptiveLabel != "Viper 1" {
+		t.Fatalf("round trip lost data: %+v", got.MessageData.InertialState.Position)
+	}
+}

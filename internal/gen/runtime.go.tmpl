@@ -1,0 +1,235 @@
+package PACKAGE
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+)
+
+const xsiNamespace = "http://www.w3.org/2001/XMLSchema-instance"
+
+// Message is implemented by every generated root message type.
+type Message interface {
+	// MessageName returns the message's XML element name.
+	MessageName() string
+	Validate() error
+}
+
+// NewMessage returns a new, empty message of the named type, or nil if the
+// message was not generated.
+func NewMessage(name string) Message {
+	if ctor, ok := messageTypes[name]; ok {
+		return ctor()
+	}
+	return nil
+}
+
+// DecodeMessage decodes one XML message of any generated type. It does not
+// validate the result; call Validate for that.
+func DecodeMessage(data []byte) (Message, error) {
+	d := xml.NewDecoder(bytes.NewReader(data))
+	for {
+		tok, err := d.Token()
+		if err == io.EOF {
+			return nil, errors.New("no message element found")
+		}
+		if err != nil {
+			return nil, err
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		if se.Name.Space != Namespace {
+			return nil, fmt.Errorf("element %s is not in namespace %s", se.Name.Local, Namespace)
+		}
+		m := NewMessage(se.Name.Local)
+		if m == nil {
+			return nil, fmt.Errorf("message %s was not generated", se.Name.Local)
+		}
+		if err := d.DecodeElement(m, &se); err != nil {
+			return nil, fmt.Errorf("decoding %s: %w", se.Name.Local, err)
+		}
+		return m, nil
+	}
+}
+
+// Ptr returns a pointer to v, for setting optional fields.
+func Ptr[T any](v T) *T { return &v }
+
+// polyValue is implemented by every type that can fill a polymorphic slot.
+type polyValue interface {
+	uciTypeName() string
+}
+
+// Poly holds the value of an element whose XSD type is abstract. On the wire
+// the concrete type is named by an xsi:type attribute. T is the generated
+// interface for the abstract type, so only its descendants fit.
+type Poly[T polyValue] struct {
+	Value T
+}
+
+// NewPoly wraps a concrete value for a polymorphic field.
+func NewPoly[T polyValue](v T) Poly[T] { return Poly[T]{Value: v} }
+
+func (p Poly[T]) isNil() bool { return any(p.Value) == nil }
+
+// MarshalXML writes the value with its xsi:type.
+func (p Poly[T]) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	if p.isNil() {
+		return fmt.Errorf("%s: polymorphic value is nil", start.Name.Local)
+	}
+	name := p.Value.uciTypeName()
+	if _, ok := concreteTypes[name]; !ok {
+		return fmt.Errorf("%s: %s is abstract and cannot be sent", start.Name.Local, name)
+	}
+	start.Attr = append(start.Attr,
+		xml.Attr{Name: xml.Name{Local: "xmlns:xsi"}, Value: xsiNamespace},
+		xml.Attr{Name: xml.Name{Local: "xmlns:uci"}, Value: Namespace},
+		xml.Attr{Name: xml.Name{Local: "xsi:type"}, Value: "uci:" + name},
+	)
+	return e.EncodeElement(p.Value, start)
+}
+
+// UnmarshalXML reads xsi:type and decodes into the matching concrete type.
+func (p *Poly[T]) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	var typeName string
+	for _, a := range start.Attr {
+		if a.Name.Local == "type" && (a.Name.Space == xsiNamespace || a.Name.Space == "xsi") {
+			typeName = a.Value
+		}
+	}
+	if typeName == "" {
+		return fmt.Errorf("%s: missing xsi:type on polymorphic element", start.Name.Local)
+	}
+	if _, local, ok := strings.Cut(typeName, ":"); ok {
+		typeName = local
+	}
+	ctor, ok := concreteTypes[typeName]
+	if !ok {
+		return fmt.Errorf("%s: xsi:type %q is unknown or was not generated", start.Name.Local, typeName)
+	}
+	v := ctor()
+	t, ok := v.(T)
+	if !ok {
+		return fmt.Errorf("%s: xsi:type %q is not allowed here", start.Name.Local, typeName)
+	}
+	if err := d.DecodeElement(v, &start); err != nil {
+		return err
+	}
+	p.Value = t
+	return nil
+}
+
+// Validate checks that the slot holds a concrete value and validates it.
+func (p *Poly[T]) Validate() error {
+	if p.isNil() {
+		return &ValidationError{Msg: "polymorphic value is nil"}
+	}
+	name := p.Value.uciTypeName()
+	if _, ok := concreteTypes[name]; !ok {
+		return &ValidationError{Msg: name + " is abstract and cannot be sent"}
+	}
+	if v, ok := any(p.Value).(interface{ Validate() error }); ok {
+		return v.Validate()
+	}
+	return nil
+}
+
+// ValidationError reports a schema constraint violation and where it occurred.
+type ValidationError struct {
+	// Path locates the offending element, e.g. "Entity.MessageData.Kinematics".
+	Path string
+	Msg  string
+}
+
+func (e *ValidationError) Error() string {
+	if e.Path == "" {
+		return e.Msg
+	}
+	return e.Path + ": " + e.Msg
+}
+
+// wrapErr prefixes the path of a nested validation error with name.
+func wrapErr(name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var ve *ValidationError
+	if errors.As(err, &ve) {
+		path := name
+		switch {
+		case ve.Path == "":
+		case strings.HasPrefix(ve.Path, "["):
+			path += ve.Path
+		default:
+			path += "." + ve.Path
+		}
+		return &ValidationError{Path: path, Msg: ve.Msg}
+	}
+	return &ValidationError{Path: name, Msg: err.Error()}
+}
+
+func invalidf(format string, args ...any) error {
+	return &ValidationError{Msg: fmt.Sprintf(format, args...)}
+}
+
+// checkCount enforces minOccurs and maxOccurs on a repeated element. A max
+// of -1 means unbounded.
+func checkCount(name string, n, min, max int) error {
+	if n < min {
+		return &ValidationError{Path: name, Msg: fmt.Sprintf("has %d item(s), need at least %d", n, min)}
+	}
+	if max >= 0 && n > max {
+		return &ValidationError{Path: name, Msg: fmt.Sprintf("has %d item(s), allowed at most %d", n, max)}
+	}
+	return nil
+}
+
+// hexMarshal and hexUnmarshal implement xs:hexBinary text encoding.
+func hexMarshal(b []byte) ([]byte, error) {
+	return []byte(strings.ToUpper(hex.EncodeToString(b))), nil
+}
+
+func hexUnmarshal(dst *[]byte, text []byte) error {
+	b, err := hex.DecodeString(strings.TrimSpace(string(text)))
+	if err != nil {
+		return err
+	}
+	*dst = b
+	return nil
+}
+
+// HexBinary is xs:hexBinary used directly as an element type.
+type HexBinary []byte
+
+func (x HexBinary) MarshalText() ([]byte, error)  { return hexMarshal(x) }
+func (x *HexBinary) UnmarshalText(b []byte) error { return hexUnmarshal((*[]byte)(x), b) }
+
+// Uint8List is a repeated xs:unsignedByte element. encoding/xml would read a
+// plain []uint8 as character data, so this type encodes one element per item.
+type Uint8List []uint8
+
+// MarshalXML writes one element per item.
+func (l Uint8List) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	for _, v := range l {
+		if err := e.EncodeElement(v, start); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// UnmarshalXML appends one decoded element.
+func (l *Uint8List) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	var v uint8
+	if err := d.DecodeElement(&v, &start); err != nil {
+		return err
+	}
+	*l = append(*l, v)
+	return nil
+}
