@@ -23,7 +23,7 @@ Requires Go 1.24+.
 `ucigen` reads the official UCI schema release zip directly. This repository pins [open-arsenal/uci](https://github.com/open-arsenal/uci) as a submodule:
 
 ```sh
-git clone --recurse-submodules https://github.com/briansterle/uci-go.git
+git clone --recurse-submodules --shallow-submodules https://github.com/briansterle/uci-go.git
 # or, in an existing clone:
 git submodule update --init
 ```
