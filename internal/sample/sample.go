@@ -206,6 +206,8 @@ func builtinValue(b string, variant int) (string, error) {
 		return "1.5", nil
 	case "float":
 		return "1.5", nil
+	case "string":
+		return "AAA", nil
 	case "dateTime":
 		return "2026-07-08T12:00:00Z", nil
 	case "time":
@@ -308,6 +310,10 @@ func stringValue(t *xsd.Type, types []*xsd.Type, variant int) (string, error) {
 		steps = append(steps, c)
 	}
 	valid := func(v string) bool {
+		// Stay clear of whitespace that a replace or collapse facet would alter.
+		if t.WhiteSpace() != "preserve" && v != strings.Join(strings.Fields(v), " ") {
+			return false
+		}
 		n := len([]rune(v))
 		if !lr.ok(n) {
 			return false

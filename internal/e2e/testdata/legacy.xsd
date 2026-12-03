@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:uci="urn:legacy" xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:legacy" elementFormDefault="qualified" version="001.0.0">
+	<xs:element name="Legacy" type="uci:LegacyMT"/>
+	<xs:complexType name="FilterPET" abstract="true">
+		<xs:sequence>
+			<xs:element name="Kind" type="uci:KindEnum" default="TWO"/>
+		</xs:sequence>
+	</xs:complexType>
+	<xs:complexType name="AreaFilterType">
+		<xs:complexContent>
+			<xs:extension base="uci:FilterPET">
+				<xs:sequence>
+					<xs:element name="Radius" type="xs:double" default="2.5"/>
+				</xs:sequence>
+			</xs:extension>
+		</xs:complexContent>
+	</xs:complexType>
+	<xs:complexType name="LegacyMT">
+		<xs:sequence>
+			<xs:element name="Text" type="xs:string"/>
+			<xs:element name="Flag" type="xs:boolean" default="true"/>
+			<xs:element name="OptFlag" type="xs:boolean" default="true" minOccurs="0"/>
+			<xs:element name="Bytes" type="xs:unsignedByte" default="7" maxOccurs="unbounded"/>
+			<xs:element name="Hex" type="uci:HexType" default="AB"/>
+			<xs:element name="Keep" type="uci:KeepType"/>
+			<xs:element name="Swap" type="uci:SwapType"/>
+			<xs:element name="Trim" type="uci:TrimType"/>
+			<xs:element name="TrimChild" type="uci:TrimChildType" default="A B"/>
+			<xs:element name="Filter" type="uci:FilterPET"/>
+		</xs:sequence>
+	</xs:complexType>
+	<xs:simpleType name="KindEnum">
+		<xs:restriction base="xs:string">
+			<xs:enumeration value="ONE"/>
+			<xs:enumeration value="TWO"/>
+		</xs:restriction>
+	</xs:simpleType>
+	<xs:simpleType name="HexType">
+		<xs:restriction base="xs:hexBinary">
+			<xs:length value="1"/>
+		</xs:restriction>
+	</xs:simpleType>
+	<xs:simpleType name="KeepType">
+		<xs:restriction base="xs:string">
+			<xs:length value="3"/>
+			<xs:whiteSpace value="preserve"/>
+			<xs:pattern value="[A-Z ]{3}"/>
+		</xs:restriction>
+	</xs:simpleType>
+	<xs:simpleType name="SwapType">
+		<xs:restriction base="xs:string">
+			<xs:whiteSpace value="replace"/>
+			<xs:pattern value="[A-Z ]{1,5}"/>
+		</xs:restriction>
+	</xs:simpleType>
+	<xs:simpleType name="TrimType">
+		<xs:restriction base="xs:string">
+			<xs:whiteSpace value="collapse"/>
+			<xs:pattern value="[A-Z ]{1,5}"/>
+		</xs:restriction>
+	</xs:simpleType>
+	<xs:simpleType name="TrimChildType">
+		<xs:restriction base="uci:TrimType">
+			<xs:maxLength value="3"/>
+		</xs:restriction>
+	</xs:simpleType>
+</xs:schema>

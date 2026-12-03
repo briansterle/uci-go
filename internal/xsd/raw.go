@@ -45,6 +45,7 @@ type rawElement struct {
 	Type       string         `xml:"type,attr"`
 	MinOccurs  string         `xml:"minOccurs,attr"`
 	MaxOccurs  string         `xml:"maxOccurs,attr"`
+	Default    *string        `xml:"default,attr"`
 	Attrs      []xml.Attr     `xml:",any,attr"`
 	Annotation *rawAnnotation `xml:"http://www.w3.org/2001/XMLSchema annotation"`
 	Other      []rawAny       `xml:",any"`
@@ -105,6 +106,7 @@ type rawRestriction struct {
 	MaxInclusive *rawFacet  `xml:"http://www.w3.org/2001/XMLSchema maxInclusive"`
 	MinExclusive *rawFacet  `xml:"http://www.w3.org/2001/XMLSchema minExclusive"`
 	MaxExclusive *rawFacet  `xml:"http://www.w3.org/2001/XMLSchema maxExclusive"`
+	WhiteSpace   *rawFacet  `xml:"http://www.w3.org/2001/XMLSchema whiteSpace"`
 	Other        []rawAny   `xml:",any"`
 }
 

@@ -7,7 +7,7 @@ UCI, the Universal Command and Control (C2) Interface, is a government-owned mes
 - Emits only the types the chosen messages need, e.g. 569 of 5,570 types for `Entity,PositionReport,OpZone`
 - Handles polymorphic elements (PETs and other abstract types) through `xsi:type`
 - Generates `Validate()` for enums, patterns, lengths, numeric ranges, list bounds and choices
-- Checks the schema against the USSDS profile and fails with the CERT number on anything outside it
+- Checks the schema against the USSDS profile and fails with the CERT number on constructs it cannot generate
 - Uses only the Go standard library, in both the tool and the generated code
 
 ## Install
@@ -108,6 +108,10 @@ Derived types in extension files join polymorphic slots automatically.
 | `maxOccurs > 1` | slice |
 | `xs:dateTime`, `xs:time`, `xs:duration` | named string types checked by pattern |
 | `xs:hexBinary` | `[]byte` with hex text encoding |
+| Element `default` | named type `Owner_Field`; an empty element decodes as the default, an absent one stays absent |
+| `xs:whiteSpace` | applied on decode and before facet checks |
+
+Element defaults, `xs:whiteSpace` and direct `xs:string` elements are accepted, although the USSDS does not allow them.
 
 ### Example
 

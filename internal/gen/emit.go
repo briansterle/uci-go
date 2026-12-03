@@ -67,6 +67,9 @@ type generator struct {
 	// gets a named list type, because encoding/xml reads a plain []uint8-kind
 	// slice as character data instead of repeated elements.
 	byteLists map[string]bool
+
+	// defaults names the generated type of each field with an XSD default.
+	defaults map[*xsd.Field]string
 }
 
 // Generate returns the Go files for the set, keyed by file name.
@@ -82,6 +85,7 @@ func Generate(s *xsd.Schema, set *Set, cfg Config) (map[string][]byte, error) {
 		embed:     map[*xsd.Type]string{},
 		aliases:   map[string]string{},
 		byteLists: map[string]bool{},
+		defaults:  map[*xsd.Field]string{},
 	}
 	g.assignNames()
 	if len(g.errs) > 0 {
@@ -193,6 +197,10 @@ func (g *generator) assignNames() {
 		}
 		seen := map[string]bool{}
 		for _, f := range t.Fields {
+			if f.Default != nil {
+				g.defaults[f] = g.names[t] + "_" + ident(f.Name)
+				g.claim(g.defaults[f], "default type for "+t.Name.Local+"."+f.Name)
+			}
 			if et, _ := g.fieldType(f); f.IsList() && g.isByteKind(f) && et != "uint8" && !g.byteLists[et] {
 				g.byteLists[et] = true
 				g.claim(et+"List", "list type for "+et)
@@ -231,6 +239,14 @@ func (g *generator) iface(t *xsd.Type) string { return g.names[t] + "Value" }
 // fieldType returns the Go element type of a field (before pointer or slice
 // decoration) and whether that type has a Validate method.
 func (g *generator) fieldType(f *xsd.Field) (string, bool) {
+	if id, ok := g.defaults[f]; ok {
+		return id, f.Type != nil
+	}
+	return g.baseType(f)
+}
+
+// baseType is fieldType without the wrapper for XSD defaults.
+func (g *generator) baseType(f *xsd.Field) (string, bool) {
 	if f.Type == nil {
 		return builtinGo[f.Builtin], false
 	}
@@ -429,6 +445,29 @@ func (g *generator) complexType(f *goFile, t *xsd.Type) {
 	f.p("}\n\n")
 
 	g.validateComplex(f, t)
+	for _, fl := range t.Fields {
+		if fl.Default != nil {
+			g.defaultType(f, t, fl)
+		}
+	}
+}
+
+// defaultType emits the named type that applies a field's XSD default.
+func (g *generator) defaultType(f *goFile, t *xsd.Type, fl *xsd.Field) {
+	id := g.defaults[fl]
+	base, validates := g.baseType(fl)
+	f.p("// %s is the type of %s.%s. An empty element decodes as %q.\n", id, g.names[t], ident(fl.Name), *fl.Default)
+	f.p("type %s %s\n\n", id, base)
+	f.p("// UnmarshalText decodes the value, applying the default to empty text.\n")
+	f.p("func (x *%s) UnmarshalText(b []byte) error {\n\treturn decodeText(b, %q, (*%s)(x))\n}\n\n", id, *fl.Default, base)
+	if validates {
+		f.p("// Validate checks the value against %s.\n", base)
+		f.p("func (x %s) Validate() error { return %s(x).Validate() }\n\n", id, base)
+	}
+	if fl.Builtin == "hexBinary" || fl.Type != nil && fl.Type.Builtin == "hexBinary" {
+		f.p("// MarshalText encodes the value as xs:hexBinary.\n")
+		f.p("func (x %s) MarshalText() ([]byte, error) { return hexMarshal(x) }\n\n", id)
+	}
 }
 
 func (g *generator) validateComplex(f *goFile, t *xsd.Type) {
@@ -571,6 +610,13 @@ func (g *generator) simpleType(f *goFile, t *xsd.Type) {
 
 	f.p("// Validate checks the value against the type's facets.\n")
 	f.p("func (x %s) Validate() error {\n", id)
+	norm := ""
+	if t.Builtin == "string" {
+		norm = map[string]string{"replace": "replaceSpace", "collapse": "collapseSpace"}[t.WhiteSpace()]
+	}
+	if norm != "" {
+		f.p("\tx = %s(%s(string(x)))\n", id, norm)
+	}
 	if t.SimpleBase != nil {
 		f.p("\tif err := %s(x).Validate(); err != nil {\n\t\treturn err\n\t}\n", g.names[t.SimpleBase])
 	}
@@ -635,6 +681,11 @@ func (g *generator) simpleType(f *goFile, t *xsd.Type) {
 	bound(fc.MinExclusive, ">", "must be greater than")
 	bound(fc.MaxExclusive, "<", "must be less than")
 	f.p("\treturn nil\n}\n\n")
+
+	if norm != "" {
+		f.p("// UnmarshalText applies the whiteSpace=%q facet.\n", t.WhiteSpace())
+		f.p("func (x *%s) UnmarshalText(b []byte) error {\n\t*x = %s(%s(string(b)))\n\treturn nil\n}\n\n", id, id, norm)
+	}
 
 	if hex {
 		f.p("// MarshalText encodes the value as xs:hexBinary.\n")

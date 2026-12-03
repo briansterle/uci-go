@@ -234,12 +234,16 @@ func (e *e2e) samples(variants int) string {
 // xmllint validates every XML file in dir against the message schema.
 func (e *e2e) xmllint(dir string) {
 	e.t.Helper()
+	e.xmllintSchema(dir, filepath.Join(schemaDir(e.t), "UCI_MessageDefinitions_v2_6_0.xsd"))
+}
+
+func (e *e2e) xmllintSchema(dir, xsdPath string) {
+	e.t.Helper()
 	if _, err := exec.LookPath("xmllint"); err != nil {
 		e.t.Log("xmllint not installed; skipping XSD validation")
 		return
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "*.xml"))
-	xsdPath := filepath.Join(schemaDir(e.t), "UCI_MessageDefinitions_v2_6_0.xsd")
 	// Batch to stay under argument limits.
 	for len(files) > 0 {
 		n := min(len(files), 400)
@@ -388,6 +392,26 @@ func TestRoundTripSelectedMessages(t *testing.T) {
 		t.Fatal("hand-built message was not written")
 	}
 	e.xmllint(handbuilt)
+}
+
+// TestLegacySchema covers constructs outside the USSDS that are still valid XSD: element
+// defaults, whiteSpace facets and direct xs:string elements.
+func TestLegacySchema(t *testing.T) {
+	const path = "testdata/legacy.xsd"
+	s, err := xsd.Load([]string{path}, xsd.Options{})
+	must(t, err)
+	e := newE2E(t, s, []string{"Legacy"})
+	in := e.samples(2)
+	e.xmllintSchema(in, path)
+	out := e.roundTrip(in)
+	e.xmllintSchema(out, path)
+	e.compare(in, out)
+
+	src, err := os.ReadFile("testdata/legacy_test.go.txt")
+	must(t, err)
+	must(t, os.WriteFile(filepath.Join(e.dir, "uci", "legacy_test.go"), src, 0o644))
+	e.run("go", "vet", "./...")
+	e.run("go", "test", "./uci/")
 }
 
 // TestRoundTripAllMessages generates the entire schema (every message and

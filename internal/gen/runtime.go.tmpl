@@ -204,6 +204,36 @@ func hexUnmarshal(dst *[]byte, text []byte) error {
 	return nil
 }
 
+// replaceSpace and collapseSpace apply the XSD whiteSpace facet.
+func replaceSpace(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func collapseSpace(s string) string {
+	return strings.Join(strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	}), " ")
+}
+
+// decodeText decodes element text into dst. Empty text takes the XSD default.
+func decodeText(text []byte, def string, dst any) error {
+	if len(text) == 0 {
+		text = []byte(def)
+	}
+	var b bytes.Buffer
+	b.WriteString("<v>")
+	if err := xml.EscapeText(&b, text); err != nil {
+		return err
+	}
+	b.WriteString("</v>")
+	return xml.Unmarshal(b.Bytes(), dst)
+}
+
 // HexBinary is xs:hexBinary used directly as an element type.
 type HexBinary []byte
 

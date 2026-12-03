@@ -84,7 +84,12 @@ type Field struct {
 	Builtin string // set when Type is nil
 	Min     int
 	Max     int // Unbounded for maxOccurs="unbounded"
-	Doc     []string
+
+	// Default is the value an empty element takes. An absent element stays
+	// absent.
+	Default *string
+
+	Doc []string
 }
 
 // Enum is one enumeration value.
@@ -102,6 +107,9 @@ type Facets struct {
 
 	// Patterns declared in one restriction step are alternatives (ORed).
 	Patterns []string
+
+	// WhiteSpace is "preserve", "replace", "collapse", or "" when undeclared.
+	WhiteSpace string
 }
 
 // AllowedBuiltins are the XSD built-in types USSDS CERT SCH-000752 permits.
@@ -110,6 +118,17 @@ var AllowedBuiltins = map[string]bool{
 	"byte": true, "unsignedInt": true, "unsignedShort": true, "unsignedByte": true,
 	"double": true, "float": true, "hexBinary": true, "dateTime": true,
 	"duration": true, "time": true,
+}
+
+// WhiteSpace returns the effective whiteSpace facet of a string simpleType,
+// inherited through its restriction chain.
+func (t *Type) WhiteSpace() string {
+	for x := t; x != nil; x = x.SimpleBase {
+		if x.Facets.WhiteSpace != "" {
+			return x.Facets.WhiteSpace
+		}
+	}
+	return "preserve"
 }
 
 // Message returns the message with the given local name.

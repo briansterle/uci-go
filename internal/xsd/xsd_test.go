@@ -18,7 +18,7 @@ func TestViolations(t *testing.T) {
 		got[v.Where+" "+v.CERT] = true
 	}
 	want := []string{
-		"MsgMT.Plain SCH-000876",          // xs:string used directly
+		"MsgMT.Fixed SCH-009996",          // fixed value
 		"MsgMT.Anon SCH-000564",           // anonymous type
 		"MsgMT.Missing ",                  // unresolved reference
 		"MsgMT.Decimal SCH-000752",        // disallowed built-in

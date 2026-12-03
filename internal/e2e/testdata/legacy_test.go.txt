@@ -1,0 +1,51 @@
+package uci_test
+
+import (
+	"testing"
+
+	"rt/uci"
+)
+
+const doc = `<Legacy xmlns="urn:legacy"><Text> free text </Text><Flag/><Bytes/><Bytes>9</Bytes><Hex/>` +
+	"<Keep> A </Keep><Swap>A\tB</Swap><Trim>\n A \t B \n</Trim><TrimChild/>" +
+	`<Filter xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:u="urn:legacy" xsi:type="u:AreaFilterType"><Kind/><Radius/></Filter></Legacy>`
+
+func decode(t *testing.T, s string) *uci.Legacy {
+	t.Helper()
+	m, err := uci.DecodeMessage([]byte(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	return m.(*uci.Legacy)
+}
+
+func TestLegacy(t *testing.T) {
+	m := decode(t, doc)
+	if m.Text != " free text " || !m.Flag || m.OptFlag != nil {
+		t.Errorf("text/flags: %+v", m)
+	}
+	if len(m.Bytes) != 2 || m.Bytes[0] != 7 || m.Bytes[1] != 9 || len(m.Hex) != 1 || m.Hex[0] != 0xAB {
+		t.Errorf("bytes %v hex %x", m.Bytes, m.Hex)
+	}
+	if m.Keep != " A " || m.Swap != "A B" || m.Trim != "A B" || m.TrimChild != "A B" {
+		t.Errorf("whitespace: %q %q %q %q", m.Keep, m.Swap, m.Trim, m.TrimChild)
+	}
+	a := m.Filter.Value.(*uci.AreaFilterType)
+	if a.Kind != "TWO" || a.Radius != 2.5 {
+		t.Errorf("filter %+v", a)
+	}
+	a.Kind = "BAD"
+	if m.Validate() == nil {
+		t.Error("bad enum accepted through a default field")
+	}
+}
+
+func TestExplicitValuesBeatDefaults(t *testing.T) {
+	m := decode(t, `<Legacy xmlns="urn:legacy"><Text>x</Text><Flag>false</Flag><OptFlag/><Bytes>1</Bytes><Hex>01</Hex><Keep>AAA</Keep><Swap>A</Swap><Trim>A</Trim><TrimChild>B</TrimChild><Filter xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="AreaFilterType"><Kind>ONE</Kind><Radius>1</Radius></Filter></Legacy>`)
+	if bool(m.Flag) || m.OptFlag == nil || !bool(*m.OptFlag) || m.TrimChild != "B" || m.Hex[0] != 1 {
+		t.Errorf("%+v", m)
+	}
+}

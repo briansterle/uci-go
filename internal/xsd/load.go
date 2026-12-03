@@ -358,6 +358,14 @@ func (l *loader) resolveSimple(t *Type, r *rawSimple) {
 	} else {
 		t.Builtin = builtin
 	}
+	if rr.WhiteSpace != nil {
+		switch v := rr.WhiteSpace.Value; v {
+		case "preserve", "replace", "collapse":
+			t.Facets.WhiteSpace = v
+		default:
+			l.violate(f, where, "", "bad whiteSpace value %q", v)
+		}
+	}
 	for _, e := range rr.Enumerations {
 		t.Enums = append(t.Enums, Enum{Value: e.Value, Doc: e.Annotation.docs()})
 	}
@@ -525,12 +533,13 @@ func (l *loader) field(f *file, t *Type, e *rawElement) *Field {
 	if !ok {
 		return nil
 	}
-	if builtin == "string" {
-		l.violate(f, where, "SCH-000876", "elements must not use xs:string directly")
-	}
 	if typ != nil {
 		l.resolve(typ)
+		if e.Default != nil && !typ.Simple {
+			l.violate(f, where, "SCH-009996", "default on an element with complex content")
+		}
 	}
+	fl.Default = e.Default
 	fl.Type, fl.Builtin = typ, builtin
 	return fl
 }

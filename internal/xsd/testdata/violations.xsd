@@ -3,7 +3,7 @@
 	<xs:element name="Msg" type="uci:MsgMT"/>
 	<xs:complexType name="MsgMT">
 		<xs:sequence>
-			<xs:element name="Plain" type="xs:string"/>
+			<xs:element name="Fixed" type="xs:int" fixed="1"/>
 			<xs:element name="Anon">
 				<xs:complexType/>
 			</xs:element>
