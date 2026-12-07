@@ -57,7 +57,14 @@ ucigen sample -schema "$SCHEMA" -message PositionReport -variant 1
 | `-pairs` | Add the partner message of Command-2, ActionRequest-2 and DataRequest-2 patterns |
 | `-out` | Output directory (required) |
 | `-pkg` | Package name; defaults to the base name of `-out` |
-| `-docs` | Copy schema annotations into doc comments; default `true` |
+| `-docs` | Doc comments from schema annotations: `full` (default), `compact` or `none`; `true` and `false` also work |
+| `-validate` | `full` (default) or `none`, which omits `Validate()` and `validate.go` |
+| `-max-enum-consts` | Omit the constants of enums with more values than this; default `-1` keeps all |
+| `-float-format` | `default` (Go's `%g`) or `plain`, which writes no exponents and writes infinities as `INF` |
+| `-exclude-types` | Glob patterns of complex types to prune; repeatable |
+| `-prune-file` | File of `-exclude-types` patterns, `#` comments allowed |
+| `-index` | Write `TYPES.txt`, a one-line-per-field index of the package |
+| `-preset` | `llm` sets `-docs=none -max-enum-consts=40 -index` unless those flags are given |
 
 Keep the message list in a file and regenerate the whole package when it changes. Types are shared across messages, so separate runs into the same package would collide.
 
@@ -83,6 +90,32 @@ ucigen gen -schema my_extensions.xsd -I "$SCHEMA" -messages MyNewCommand -pairs 
 
 Derived types in extension files join polymorphic slots automatically.
 
+### Smaller output
+
+A few messages can pull in hundreds of types. For `OpZone,Entity` on UCI 2.6 the default output is 22,400 lines of Go. These options shrink it, for example to keep the package within an LLM's context:
+
+```sh
+# Rank the types whose exclusion removes the most of the closure
+ucigen list -schema "$SCHEMA" -messages OpZone,Entity -closure-breakdown
+
+# Lean package: no docs, capped enum constants, TYPES.txt, pruned subtrees
+ucigen gen -schema "$SCHEMA" -messages OpZone,Entity -preset=llm -prune-file prune.txt -out ./uci
+```
+
+Measured on `OpZone,Entity` (UCI 2.6, 560 types):
+
+| Flags | `messages.go` + `types.go` + `simple.go` | All `.go` |
+|---|---|---|
+| defaults | 10,615 lines, 514 KB | 22,439 lines, 988 KB |
+| `-docs=compact` | 6,203 lines, 342 KB | 15,487 lines, 812 KB |
+| `-preset=llm` | 4,392 lines, 162 KB | 11,708 lines, 401 KB |
+| `-preset=llm -validate=none` | 4,392 lines, 162 KB | 4,663 lines, 171 KB |
+| `-preset=llm -validate=none` + 11 prune patterns (360 types) | 2,213 lines, 82 KB | 2,520 lines, 91 KB |
+
+Validation code and large code lists sit in their own files, so a harness can hide `validate.go` and `codelists.go` from a model and still show it the types.
+
+Pruning replaces a field's generated type with `RawXML`, which keeps the element's attributes and content. A decoded message re-encodes with the same elements, text and `xsi:type`s, so pruning loses no data, but the pruned content is untyped. Only optional fields and choice branches can be pruned. `gen` fails if a pattern hits a required field, or matches no complex type in the closure.
+
 ## Generated package
 
 | File | Contents |
@@ -90,19 +123,22 @@ Derived types in extension files join polymorphic slots automatically.
 | `messages.go` | One root type per message, `Namespace`, `SchemaVersion` |
 | `types.go` | Structs for complex types, with `Validate()` |
 | `simple.go` | Named simple types, enum constants, facet checks |
+| `codelists.go` | Constants of enums with more than 50 values, such as country codes |
+| `validate.go` | `Validate()` methods, enum value tables, `ValidationError` and helpers |
 | `poly.go` | Interfaces and the `xsi:type` registry for polymorphic slots |
-| `runtime.go` | `DecodeMessage`, `Poly`, `ValidationError`, `Ptr` and helpers |
+| `runtime.go` | `DecodeMessage`, `Poly`, `Ptr`, `RawXML` and helpers |
+| `TYPES.txt` | With `-index`: every struct and its fields, one line each |
 
 ### Mapping
 
 | XSD | Go |
 |---|---|
 | Message element `Entity` | `type Entity struct { XMLName; EntityMT }` |
-| `complexType` + `sequence` | struct, fields in schema order |
+| `complexType` + `sequence` | struct, fields in schema order; a tag only when the Go name differs |
 | `complexContent/extension` | base struct embedded first |
 | `choice` | struct of pointer fields; `Validate()` requires exactly one |
 | Abstract type used as element type | `Poly[XValue]`, typed by `xsi:type` |
-| Enum `simpleType` | `type XEnum string` + `XEnum_VALUE` constants |
+| Enum `simpleType` | `type XEnum string` + `XEnum_VALUE` constants; enums with equal value sets share one sorted lookup table |
 | Other `simpleType` | named type over the base; facets in `Validate()` |
 | `minOccurs="0"` | pointer |
 | `maxOccurs > 1` | slice |
@@ -110,6 +146,8 @@ Derived types in extension files join polymorphic slots automatically.
 | `xs:hexBinary` | `[]byte` with hex text encoding |
 | Element `default` | named type `Owner_Field`; an empty element decodes as the default, an absent one stays absent |
 | `xs:whiteSpace` | applied on decode and before facet checks |
+| Pruned field | `RawXML` |
+| `xs:double`, `xs:float` element with `-float-format=plain` | `Double`, `Float` |
 
 Element defaults, `xs:whiteSpace` and direct `xs:string` elements are accepted, although the USSDS does not allow them.
 
@@ -187,7 +225,7 @@ The end-to-end tests use the schema zip from the submodule and skip when it is m
 5. Check the output with `xmllint`
 6. Compare input and output element by element
 
-The tests run on two message sets. One run uses `Entity,PositionReport,OpZone` plus API tests from `testdata/api_test.go.txt`. The other uses all 725 messages and 1,450 samples. `xmllint` ships with macOS; the XSD checks are skipped if it is missing.
+The main runs use `Entity,PositionReport,OpZone` plus API tests from `testdata/api_test.go.txt`, and all 725 messages with 1,450 samples. Further runs cover compact docs, and a lean package with pruned subtrees that decodes samples built from the full closure. `xmllint` ships with macOS; the XSD checks are skipped if it is missing.
 
 ## Limitations
 
@@ -195,7 +233,8 @@ The tests run on two message sets. One run uses `Entity,PositionReport,OpZone` p
 - `xsi:type` is honored only on elements whose declared type is abstract. When a derived type is sent in place of a concrete base, the derived-only fields are dropped on decode.
 - The decoder accepts elements in any order and ignores unknown elements. Marshaling always writes schema order.
 - `dateTime`, `time` and `duration` stay strings. Only their schema patterns are checked.
-- Go writes infinite floats as `+Inf`, which is not valid `xs:double` (`INF`).
+- By default Go writes infinite floats as `+Inf`, which is not valid `xs:double` (`INF`). `-float-format=plain` writes `INF`.
+- `RawXML` writes namespace declarations on each element it holds, so its output is longer than the input, but equivalent.
 - A field typed `MessageType` (an embedded message) accepts only the messages in the generated set.
 
 ## Repository layout
@@ -204,7 +243,7 @@ The tests run on two message sets. One run uses `Entity,PositionReport,OpZone` p
 |---|---|
 | `cmd/ucigen` | Command-line tool |
 | `internal/xsd` | XSD loader, USSDS profile checks, XSD-to-Go pattern translation |
-| `internal/gen` | Type closure and Go code generation |
+| `internal/gen` | Type closure, pruning and Go code generation |
 | `internal/sample` | Schema-valid sample XML instances |
 | `internal/e2e` | End-to-end tests |
 | `third_party/uci` | Submodule: [open-arsenal/uci](https://github.com/open-arsenal/uci) |

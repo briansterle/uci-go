@@ -2,6 +2,8 @@ package gen
 
 import (
 	"fmt"
+	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -21,9 +23,17 @@ type Set struct {
 	// with xsi:type and decode polymorphically.
 	Slots []*xsd.Type
 
+	// Pruned lists the excluded types that fields refer to. Those fields
+	// hold RawXML instead of a generated type.
+	Pruned []*xsd.Type
+
 	in   map[*xsd.Type]bool
 	slot map[*xsd.Type]bool
+	raw  map[*xsd.Field]bool
 }
+
+// IsRaw reports whether field f was pruned and holds RawXML.
+func (s *Set) IsRaw(f *xsd.Field) bool { return s.raw[f] }
 
 // Has reports whether t is in the set.
 func (s *Set) Has(t *xsd.Type) bool { return s.in[t] }
@@ -98,7 +108,38 @@ func partner(s *xsd.Schema, m *xsd.Message) string {
 // used as an element type, all of its concrete descendants join the set,
 // because any of them may arrive on the wire.
 func Closure(msgs []*xsd.Message) *Set {
-	s := &Set{Messages: msgs, in: map[*xsd.Type]bool{}, slot: map[*xsd.Type]bool{}}
+	s, _ := ClosureExcluding(msgs, nil)
+	return s
+}
+
+// ClosureExcluding is Closure with pruning. A field whose complex type
+// matches one of the glob patterns holds RawXML, and the closure does not
+// descend into it. Only optional fields and choice branches can be pruned,
+// and every pattern must match at least one field.
+func ClosureExcluding(msgs []*xsd.Message, patterns []string) (*Set, error) {
+	for _, p := range patterns {
+		if _, err := path.Match(p, ""); err != nil {
+			return nil, fmt.Errorf("bad exclude pattern %q: %w", p, err)
+		}
+	}
+	matched := map[string]bool{}
+	excluded := func(t *xsd.Type) bool {
+		if t.Simple {
+			return false
+		}
+		hit := false
+		for _, p := range patterns {
+			if ok, _ := path.Match(p, t.Name.Local); ok {
+				matched[p] = true
+				hit = true
+			}
+		}
+		return hit
+	}
+
+	s := &Set{Messages: msgs, in: map[*xsd.Type]bool{}, slot: map[*xsd.Type]bool{}, raw: map[*xsd.Field]bool{}}
+	pruned := map[*xsd.Type]bool{}
+	var required []string
 	var visit func(t *xsd.Type)
 	visit = func(t *xsd.Type) {
 		if t == nil || s.in[t] {
@@ -110,6 +151,15 @@ func Closure(msgs []*xsd.Message) *Set {
 		for _, f := range t.Fields {
 			ft := f.Type
 			if ft == nil {
+				continue
+			}
+			if excluded(ft) {
+				if f.Min > 0 && t.Compositor != xsd.CompChoice {
+					required = append(required, fmt.Sprintf("%s.%s (%s)", t.Name.Local, f.Name, ft.Name.Local))
+					continue
+				}
+				s.raw[f] = true
+				pruned[ft] = true
 				continue
 			}
 			visit(ft)
@@ -126,6 +176,31 @@ func Closure(msgs []*xsd.Message) *Set {
 	for _, m := range msgs {
 		visit(m.Type)
 	}
+	if len(required) > 0 {
+		sort.Strings(required)
+		return nil, fmt.Errorf("cannot prune required fields:\n  %s", strings.Join(required, "\n  "))
+	}
+	var unused []string
+	var full *Set
+	for _, p := range patterns {
+		if matched[p] {
+			continue
+		}
+		// A pattern may only match types inside another pruned subtree.
+		if full == nil {
+			full = Closure(msgs)
+		}
+		if !slices.ContainsFunc(full.Types, func(t *xsd.Type) bool {
+			ok, _ := path.Match(p, t.Name.Local)
+			return ok && !t.Simple
+		}) {
+			unused = append(unused, p)
+		}
+	}
+	if len(unused) > 0 {
+		return nil, fmt.Errorf("exclude pattern(s) match no complex type in the closure: %s", strings.Join(unused, ", "))
+	}
+
 	for t := range s.in {
 		s.Types = append(s.Types, t)
 	}
@@ -134,5 +209,50 @@ func Closure(msgs []*xsd.Message) *Set {
 		s.Slots = append(s.Slots, t)
 	}
 	sort.Slice(s.Slots, func(i, j int) bool { return s.Slots[i].Name.Local < s.Slots[j].Name.Local })
-	return s
+	for t := range pruned {
+		s.Pruned = append(s.Pruned, t)
+	}
+	sort.Slice(s.Pruned, func(i, j int) bool { return s.Pruned[i].Name.Local < s.Pruned[j].Name.Local })
+	return s, nil
+}
+
+// Saving is how many types excluding one type would remove from a closure.
+type Saving struct {
+	Type    *xsd.Type
+	Removed int
+}
+
+// PruneCandidates ranks the complex types that only optional fields or choice
+// branches refer to by how many types excluding each would remove.
+func PruneCandidates(msgs []*xsd.Message) []Saving {
+	full := Closure(msgs)
+	roots := map[*xsd.Type]bool{}
+	for _, m := range msgs {
+		roots[m.Type] = true
+	}
+	seen := map[*xsd.Type]bool{}
+	var out []Saving
+	for _, t := range full.Types {
+		for _, f := range t.Fields {
+			ft := f.Type
+			if ft == nil || ft.Simple || roots[ft] || seen[ft] {
+				continue
+			}
+			seen[ft] = true
+			s, err := ClosureExcluding(msgs, []string{ft.Name.Local})
+			if err != nil {
+				continue
+			}
+			if n := len(full.Types) - len(s.Types); n > 0 {
+				out = append(out, Saving{ft, n})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Removed != out[j].Removed {
+			return out[i].Removed > out[j].Removed
+		}
+		return out[i].Type.Name.Local < out[j].Type.Name.Local
+	})
+	return out
 }

@@ -1,4 +1,4 @@
-package PACKAGE
+package {{.Package}}
 
 import (
 	"bytes"
@@ -7,6 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+{{- if .FloatPlain}}
+	"math"
+	"strconv"
+{{- end}}
 	"strings"
 )
 
@@ -16,7 +20,9 @@ const xsiNamespace = "http://www.w3.org/2001/XMLSchema-instance"
 type Message interface {
 	// MessageName returns the message's XML element name.
 	MessageName() string
+{{- if .Validate}}
 	Validate() error
+{{- end}}
 }
 
 // NewMessage returns a new, empty message of the named type, or nil if the
@@ -125,71 +131,6 @@ func (p *Poly[T]) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	return nil
 }
 
-// Validate checks that the slot holds a concrete value and validates it.
-func (p *Poly[T]) Validate() error {
-	if p.isNil() {
-		return &ValidationError{Msg: "polymorphic value is nil"}
-	}
-	name := p.Value.uciTypeName()
-	if _, ok := concreteTypes[name]; !ok {
-		return &ValidationError{Msg: name + " is abstract and cannot be sent"}
-	}
-	if v, ok := any(p.Value).(interface{ Validate() error }); ok {
-		return v.Validate()
-	}
-	return nil
-}
-
-// ValidationError reports a schema constraint violation and where it occurred.
-type ValidationError struct {
-	// Path locates the offending element, e.g. "Entity.MessageData.Kinematics".
-	Path string
-	Msg  string
-}
-
-func (e *ValidationError) Error() string {
-	if e.Path == "" {
-		return e.Msg
-	}
-	return e.Path + ": " + e.Msg
-}
-
-// wrapErr prefixes the path of a nested validation error with name.
-func wrapErr(name string, err error) error {
-	if err == nil {
-		return nil
-	}
-	var ve *ValidationError
-	if errors.As(err, &ve) {
-		path := name
-		switch {
-		case ve.Path == "":
-		case strings.HasPrefix(ve.Path, "["):
-			path += ve.Path
-		default:
-			path += "." + ve.Path
-		}
-		return &ValidationError{Path: path, Msg: ve.Msg}
-	}
-	return &ValidationError{Path: name, Msg: err.Error()}
-}
-
-func invalidf(format string, args ...any) error {
-	return &ValidationError{Msg: fmt.Sprintf(format, args...)}
-}
-
-// checkCount enforces minOccurs and maxOccurs on a repeated element. A max
-// of -1 means unbounded.
-func checkCount(name string, n, min, max int) error {
-	if n < min {
-		return &ValidationError{Path: name, Msg: fmt.Sprintf("has %d item(s), need at least %d", n, min)}
-	}
-	if max >= 0 && n > max {
-		return &ValidationError{Path: name, Msg: fmt.Sprintf("has %d item(s), allowed at most %d", n, max)}
-	}
-	return nil
-}
-
 // hexMarshal and hexUnmarshal implement xs:hexBinary text encoding.
 func hexMarshal(b []byte) ([]byte, error) {
 	return []byte(strings.ToUpper(hex.EncodeToString(b))), nil
@@ -263,3 +204,116 @@ func (l *Uint8List) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
 	*l = append(*l, v)
 	return nil
 }
+{{if .Raw}}
+// RawXML holds an element whose type was pruned from generation. It keeps the
+// element's attributes and content, so a decoded message re-encodes with the
+// same elements and text. Names in Attr and Content are namespace-resolved.
+type RawXML struct {
+	Attr    []xml.Attr
+	Content []xml.Token
+}
+
+// UnmarshalXML records the element.
+func (r *RawXML) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	r.Attr = keepAttrs(start.Attr)
+	r.Content = nil
+	depth := 0
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			t.Attr = keepAttrs(t.Attr)
+			tok = t
+		case xml.EndElement:
+			if depth == 0 {
+				return nil
+			}
+			depth--
+		case xml.ProcInst, xml.Directive:
+			continue
+		}
+		r.Content = append(r.Content, xml.CopyToken(tok))
+	}
+}
+
+// MarshalXML writes the recorded element.
+func (r RawXML) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
+	start.Attr = encodeAttrs(r.Attr)
+	if err := e.EncodeToken(start); err != nil {
+		return err
+	}
+	for _, tok := range r.Content {
+		if se, ok := tok.(xml.StartElement); ok {
+			se.Attr = encodeAttrs(se.Attr)
+			tok = se
+		}
+		if err := e.EncodeToken(tok); err != nil {
+			return err
+		}
+	}
+	return e.EncodeToken(start.End())
+}
+
+// keepAttrs drops namespace declarations, which the encoder writes itself.
+func keepAttrs(attrs []xml.Attr) []xml.Attr {
+	var out []xml.Attr
+	for _, a := range attrs {
+		if a.Name.Space != "xmlns" && a.Name.Local != "xmlns" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// encodeAttrs writes xsi:type with the prefixes Poly uses, because its value
+// is a QName whose original prefix may not be declared in the output.
+func encodeAttrs(attrs []xml.Attr) []xml.Attr {
+	var out []xml.Attr
+	for _, a := range attrs {
+		if a.Name.Space == xsiNamespace && a.Name.Local == "type" {
+			_, local, ok := strings.Cut(a.Value, ":")
+			if !ok {
+				local = a.Value
+			}
+			out = append(out,
+				xml.Attr{Name: xml.Name{Local: "xmlns:xsi"}, Value: xsiNamespace},
+				xml.Attr{Name: xml.Name{Local: "xmlns:uci"}, Value: Namespace},
+				xml.Attr{Name: xml.Name{Local: "xsi:type"}, Value: "uci:" + local},
+			)
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+{{end}}{{if .FloatPlain}}
+// Double is xs:double used directly as an element type. It encodes without
+// exponents.
+type Double float64
+
+func (x Double) MarshalText() ([]byte, error) { return formatFloat(float64(x), 64), nil }
+
+// Float is xs:float used directly as an element type. It encodes without
+// exponents.
+type Float float32
+
+func (x Float) MarshalText() ([]byte, error) { return formatFloat(float64(x), 32), nil }
+
+// formatFloat writes plain decimal notation, and INF, -INF and NaN in their
+// XSD forms.
+func formatFloat(f float64, bits int) []byte {
+	switch {
+	case math.IsInf(f, 1):
+		return []byte("INF")
+	case math.IsInf(f, -1):
+		return []byte("-INF")
+	case math.IsNaN(f):
+		return []byte("NaN")
+	}
+	return strconv.AppendFloat(nil, f, 'f', -1, bits)
+}
+{{end}}

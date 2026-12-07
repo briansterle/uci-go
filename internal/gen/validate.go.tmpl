@@ -1,0 +1,143 @@
+// Validate checks that the slot holds a concrete value and validates it.
+func (p *Poly[T]) Validate() error {
+	if p == nil {
+		return nil
+	}
+	if p.isNil() {
+		return &ValidationError{Msg: "polymorphic value is nil"}
+	}
+	name := p.Value.uciTypeName()
+	if _, ok := concreteTypes[name]; !ok {
+		return &ValidationError{Msg: name + " is abstract and cannot be sent"}
+	}
+	if v, ok := any(p.Value).(interface{ Validate() error }); ok {
+		return v.Validate()
+	}
+	return nil
+}
+
+// ValidationError reports a schema constraint violation and where it occurred.
+type ValidationError struct {
+	// Path locates the offending element, e.g. "Entity.MessageData.Kinematics".
+	Path string
+	Msg  string
+}
+
+func (e *ValidationError) Error() string {
+	if e.Path == "" {
+		return e.Msg
+	}
+	return e.Path + ": " + e.Msg
+}
+
+// wrapErr prefixes the path of a nested validation error with name.
+func wrapErr(name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var ve *ValidationError
+	if errors.As(err, &ve) {
+		path := name
+		switch {
+		case ve.Path == "":
+		case strings.HasPrefix(ve.Path, "["):
+			path += ve.Path
+		default:
+			path += "." + ve.Path
+		}
+		return &ValidationError{Path: path, Msg: ve.Msg}
+	}
+	return &ValidationError{Path: name, Msg: err.Error()}
+}
+
+func invalidf(format string, args ...any) error {
+	return &ValidationError{Msg: fmt.Sprintf(format, args...)}
+}
+
+// checkCount enforces minOccurs and maxOccurs on a repeated element. A max
+// of -1 means unbounded.
+func checkCount(name string, n, min, max int) error {
+	if n < min {
+		return &ValidationError{Path: name, Msg: fmt.Sprintf("has %d item(s), need at least %d", n, min)}
+	}
+	if max >= 0 && n > max {
+		return &ValidationError{Path: name, Msg: fmt.Sprintf("has %d item(s), allowed at most %d", n, max)}
+	}
+	return nil
+}
+
+// inList reports whether v is in the sorted list.
+func inList(list []string, v string) bool {
+	_, ok := slices.BinarySearch(list, v)
+	return ok
+}
+
+var patterns sync.Map // XSD pattern translation -> *regexp.Regexp
+
+// matchPattern reports whether s matches the anchored Go regexp expr. Each
+// expression compiles on first use.
+func matchPattern(expr, s string) bool {
+	re, ok := patterns.Load(expr)
+	if !ok {
+		re, _ = patterns.LoadOrStore(expr, regexp.MustCompile(expr))
+	}
+	return re.(*regexp.Regexp).MatchString(s)
+}
+
+type validator interface{ Validate() error }
+
+// firstErr returns the first non-nil error.
+func firstErr(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validOpt validates an optional element.
+func validOpt[T any, P interface {
+	*T
+	validator
+}](v *T) error {
+	if v == nil {
+		return nil
+	}
+	return P(v).Validate()
+}
+
+// validEach validates every item of a repeated element.
+func validEach[T any, P interface {
+	*T
+	validator
+}](name string, items []T) error {
+	for i := range items {
+		if err := P(&items[i]).Validate(); err != nil {
+			return wrapErr(fmt.Sprintf("%s[%d]", name, i), err)
+		}
+	}
+	return nil
+}
+
+// checkCountIfAny is checkCount for a choice branch, which may be absent.
+func checkCountIfAny(name string, n, min, max int) error {
+	if n == 0 {
+		return nil
+	}
+	return checkCount(name, n, min, max)
+}
+
+// checkChoice requires exactly one branch of a choice to be present.
+func checkChoice(names string, present ...bool) error {
+	n := 0
+	for _, p := range present {
+		if p {
+			n++
+		}
+	}
+	if n != 1 {
+		return invalidf("exactly one of %s must be set, found %d", names, n)
+	}
+	return nil
+}

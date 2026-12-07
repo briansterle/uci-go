@@ -6,9 +6,11 @@ import (
 	_ "embed"
 	"fmt"
 	"go/format"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"text/template"
 	"unicode"
 
 	"github.com/briansterle/uci-go/internal/xsd"
@@ -17,12 +19,60 @@ import (
 //go:embed runtime.go.tmpl
 var runtimeSrc string
 
+//go:embed validate.go.tmpl
+var validateSrc string
+
+var runtimeTmpl = template.Must(template.New("runtime").Parse(runtimeSrc))
+
+// DocMode selects how much of the schema annotations become Go comments.
+type DocMode int
+
+const (
+	DocsFull    DocMode = iota // every annotation
+	DocsCompact                // first sentence, at most compactWidth characters
+	DocsNone                   // no comments on generated declarations
+)
+
+// ParseDocMode reads full, compact or none. true and false mean full and none.
+func ParseDocMode(s string) (DocMode, error) {
+	switch s {
+	case "full", "true", "1":
+		return DocsFull, nil
+	case "compact":
+		return DocsCompact, nil
+	case "none", "false", "0":
+		return DocsNone, nil
+	}
+	return 0, fmt.Errorf("unknown docs mode %q; want full, compact or none", s)
+}
+
 // Config controls code generation.
 type Config struct {
 	Package string
-	Docs    bool   // copy XSD annotations into Go doc comments
+	Docs    DocMode
 	Command string // recorded in the file header
+
+	// NoValidate omits Validate methods and the validation runtime.
+	NoValidate bool
+
+	// MaxEnumConsts omits the constants of enums with more values than this.
+	// Negative means no limit.
+	MaxEnumConsts int
+
+	// FloatPlain writes floating-point values without exponents and writes
+	// infinities as INF and -INF. Direct xs:double and xs:float elements use
+	// the runtime types Double and Float.
+	FloatPlain bool
+
+	// Index adds TYPES.txt, a one-line-per-field index of the package.
+	Index bool
 }
+
+// codeListMin is the enum size from which constants go to codelists.go.
+const codeListMin = 50
+
+// compactWidth bounds a compact doc comment.
+const compactWidth = 100
 
 // builtinGo maps XSD built-ins to Go types.
 var builtinGo = map[string]string{
@@ -70,6 +120,11 @@ type generator struct {
 
 	// defaults names the generated type of each field with an XSD default.
 	defaults map[*xsd.Field]string
+
+	// enumTables names the sorted value table of each enum value set.
+	enumTables map[string]string
+
+	types, simple, codes, valid *goFile
 }
 
 // Generate returns the Go files for the set, keyed by file name.
@@ -77,26 +132,46 @@ func Generate(s *xsd.Schema, set *Set, cfg Config) (map[string][]byte, error) {
 	if cfg.Package == "" {
 		cfg.Package = "uci"
 	}
+
 	g := &generator{
 		cfg: cfg, schema: s, set: set,
-		names:     map[*xsd.Type]string{},
-		owner:     map[string]string{},
-		typeName:  map[*xsd.Type]bool{},
-		embed:     map[*xsd.Type]string{},
-		aliases:   map[string]string{},
-		byteLists: map[string]bool{},
-		defaults:  map[*xsd.Field]string{},
+		names:      map[*xsd.Type]string{},
+		owner:      map[string]string{},
+		typeName:   map[*xsd.Type]bool{},
+		embed:      map[*xsd.Type]string{},
+		aliases:    map[string]string{},
+		byteLists:  map[string]bool{},
+		defaults:   map[*xsd.Field]string{},
+		enumTables: map[string]string{},
 	}
 	g.assignNames()
 	if len(g.errs) > 0 {
 		return nil, fmt.Errorf("naming conflicts:\n  %s", strings.Join(g.errs, "\n  "))
 	}
 
+	g.types, g.simple, g.codes = g.newFile(), g.newFile(), g.newFile()
+	if !cfg.NoValidate {
+		g.valid = g.newFile()
+	}
 	files := map[string]*goFile{
-		"messages.go": g.messagesFile(),
-		"types.go":    g.typesFile(),
-		"simple.go":   g.simpleFile(),
-		"poly.go":     g.polyFile(),
+		"messages.go":  g.messagesFile(),
+		"types.go":     g.typesFile(),
+		"simple.go":    g.simpleFile(),
+		"poly.go":      g.polyFile(),
+		"codelists.go": g.codes,
+	}
+	if g.valid != nil {
+		g.valid.imports["errors"] = true
+		g.valid.imports["fmt"] = true
+		g.valid.imports["regexp"] = true
+		g.valid.imports["slices"] = true
+		g.valid.imports["strings"] = true
+		g.valid.imports["sync"] = true
+		g.valid.p("%s", validateSrc)
+		files["validate.go"] = g.valid
+	}
+	if g.codes.body.Len() == 0 {
+		delete(files, "codelists.go")
 	}
 	if len(g.errs) > 0 {
 		return nil, fmt.Errorf("generation failed:\n  %s", strings.Join(g.errs, "\n  "))
@@ -110,12 +185,25 @@ func Generate(s *xsd.Schema, set *Set, cfg Config) (map[string][]byte, error) {
 		}
 		out[name] = src
 	}
-	rt := strings.Replace(runtimeSrc, "package PACKAGE", g.header()+"\npackage "+cfg.Package, 1)
-	src, err := format.Source([]byte(rt))
+	var rt bytes.Buffer
+	rt.WriteString(g.header() + "\n")
+	err := runtimeTmpl.Execute(&rt, map[string]any{
+		"Package":    cfg.Package,
+		"Validate":   !cfg.NoValidate,
+		"Raw":        len(set.Pruned) > 0,
+		"FloatPlain": cfg.FloatPlain,
+	})
+	if err != nil {
+		return nil, err
+	}
+	src, err := format.Source(rt.Bytes())
 	if err != nil {
 		return nil, fmt.Errorf("runtime.go: %w", err)
 	}
 	out["runtime.go"] = src
+	if cfg.Index {
+		out["TYPES.txt"] = g.index()
+	}
 	return out, nil
 }
 
@@ -163,15 +251,24 @@ func (g *generator) claim(id, who string) {
 }
 
 func (g *generator) assignNames() {
-	for _, id := range runtimeIdents {
+	ids := runtimeIdents
+	if len(g.set.Pruned) > 0 {
+		ids = append(ids, "RawXML")
+	}
+	if g.cfg.FloatPlain {
+		ids = append(ids, "Double", "Float")
+	}
+	for _, id := range ids {
 		g.claim(id, "the runtime")
 	}
 	for _, t := range g.set.Types {
 		id := ident(t.Name.Local)
 		g.names[t] = id
 		g.claim(id, "type "+t.Name.Local)
-		for _, e := range t.Enums {
-			g.claim(enumConst(id, e.Value), "enum "+t.Name.Local+"."+e.Value)
+		if g.enumConsts(t) {
+			for _, e := range t.Enums {
+				g.claim(enumConst(id, e.Value), "enum "+t.Name.Local+"."+e.Value)
+			}
 		}
 	}
 	for _, m := range g.set.Messages {
@@ -236,6 +333,30 @@ func enumConst(typeIdent, value string) string {
 
 func (g *generator) iface(t *xsd.Type) string { return g.names[t] + "Value" }
 
+// enumConsts reports whether t's enum values get Go constants.
+func (g *generator) enumConsts(t *xsd.Type) bool {
+	return len(t.Enums) > 0 && (g.cfg.MaxEnumConsts < 0 || len(t.Enums) <= g.cfg.MaxEnumConsts)
+}
+
+// isFloat reports whether builtin is an XSD floating-point type.
+func isFloat(builtin string) bool { return builtin == "double" || builtin == "float" }
+
+// floatBits is the precision of a floating-point builtin.
+func floatBits(builtin string) int {
+	if builtin == "float" {
+		return 32
+	}
+	return 64
+}
+
+// rootBuiltin is the XSD built-in under a field.
+func rootBuiltin(f *xsd.Field) string {
+	if f.Type == nil {
+		return f.Builtin
+	}
+	return f.Type.Builtin
+}
+
 // fieldType returns the Go element type of a field (before pointer or slice
 // decoration) and whether that type has a Validate method.
 func (g *generator) fieldType(f *xsd.Field) (string, bool) {
@@ -247,7 +368,13 @@ func (g *generator) fieldType(f *xsd.Field) (string, bool) {
 
 // baseType is fieldType without the wrapper for XSD defaults.
 func (g *generator) baseType(f *xsd.Field) (string, bool) {
+	if g.set.IsRaw(f) {
+		return "RawXML", false
+	}
 	if f.Type == nil {
+		if g.cfg.FloatPlain && isFloat(f.Builtin) {
+			return map[string]string{"double": "Double", "float": "Float"}[f.Builtin], false
+		}
 		return builtinGo[f.Builtin], false
 	}
 	if g.set.IsSlot(f.Type) {
@@ -258,6 +385,9 @@ func (g *generator) baseType(f *xsd.Field) (string, bool) {
 
 // isByteKind reports whether the field's Go element type has kind uint8.
 func (g *generator) isByteKind(f *xsd.Field) bool {
+	if g.set.IsRaw(f) {
+		return false
+	}
 	if f.Type == nil {
 		return f.Builtin == "unsignedByte"
 	}
@@ -310,18 +440,28 @@ func (f *goFile) render(header string) ([]byte, error) {
 	return src, nil
 }
 
-// doc writes an XSD annotation as a Go comment, preceded by lead.
-func (g *generator) doc(f *goFile, indent, lead string, docs []string) {
+// doc writes a declaration's comment. lead names the declaration, note adds
+// usage the reader needs, and docs are the XSD annotations. Compact mode
+// writes note and the first sentence of docs on one line.
+func (g *generator) doc(f *goFile, indent, lead, note string, docs []string) {
+	switch g.cfg.Docs {
+	case DocsNone:
+		return
+	case DocsCompact:
+		text := strings.TrimSpace(summary(docs) + " " + note)
+		if text != "" {
+			f.p("%s\n", wrapComment(indent, text))
+		}
+		return
+	}
+	lead = strings.TrimSpace(lead + " " + note)
 	if lead != "" {
 		f.p("%s\n", wrapComment(indent, lead))
-	}
-	if !g.cfg.Docs {
-		return
 	}
 	first := lead == ""
 	for _, d := range docs {
 		d = strings.Join(strings.Fields(d), " ")
-		if d == "" || strings.HasPrefix(d, "UCI_PRIMITIVE:") {
+		if boilerplate(d) {
 			continue
 		}
 		if !first {
@@ -330,6 +470,36 @@ func (g *generator) doc(f *goFile, indent, lead string, docs []string) {
 		first = false
 		f.p("%s\n", wrapComment(indent, d))
 	}
+}
+
+// boilerplate reports annotation text that carries no information.
+func boilerplate(d string) bool {
+	return d == "" || d == "No annotation will be provided." ||
+		strings.HasPrefix(d, "UCI_PRIMITIVE:") ||
+		strings.HasPrefix(d, "See annotations in child elements")
+}
+
+// summary returns the first sentence of the first informative annotation,
+// cut to compactWidth characters.
+func summary(docs []string) string {
+	for _, d := range docs {
+		d = strings.Join(strings.Fields(d), " ")
+		if boilerplate(d) {
+			continue
+		}
+		if i := strings.Index(d, ". "); i >= 0 {
+			d = d[:i+1]
+		}
+		if len(d) > compactWidth {
+			cut := strings.LastIndexByte(d[:compactWidth-3], ' ')
+			if cut <= 0 {
+				cut = compactWidth - 3
+			}
+			d = d[:cut] + "..."
+		}
+		return d
+	}
+	return ""
 }
 
 func wrapComment(indent, text string) string {
@@ -375,11 +545,13 @@ func (g *generator) messagesFile() *goFile {
 		if len(notes) > 0 {
 			lead += " (" + strings.Join(notes, ", ") + ")"
 		}
-		g.doc(f, "", lead+".", m.Doc)
+		g.doc(f, "", lead+".", "", m.Doc)
 		f.p("type %s struct {\n\tXMLName xml.Name `xml:\"%s %s\"`\n\t%s\n}\n\n", id, m.Name.Space, m.Name.Local, mt)
 		f.p("// MessageName returns %q.\nfunc (*%s) MessageName() string { return %q }\n\n", m.Name.Local, id, m.Name.Local)
-		f.p("// Validate checks the message against the schema's constraints.\n")
-		f.p("func (x *%s) Validate() error { return wrapErr(%q, x.%s.Validate()) }\n\n", id, m.Name.Local, mt)
+		if g.valid != nil {
+			g.valid.p("// Validate checks the message against the schema's constraints.\n")
+			g.valid.p("func (x *%s) Validate() error { return wrapErr(%q, x.%s.Validate()) }\n\n", id, m.Name.Local, mt)
+		}
 	}
 
 	f.p("var messageTypes = map[string]func() Message{\n")
@@ -393,7 +565,7 @@ func (g *generator) messagesFile() *goFile {
 // --- types.go -------------------------------------------------------------
 
 func (g *generator) typesFile() *goFile {
-	f := g.newFile()
+	f := g.types
 	var aliases []string
 	for a := range g.aliases {
 		aliases = append(aliases, a)
@@ -414,25 +586,30 @@ func (g *generator) typesFile() *goFile {
 func (g *generator) complexType(f *goFile, t *xsd.Type) {
 	id := g.names[t]
 	lead := fmt.Sprintf("%s is the XSD complexType %s%s.", id, t.Name.Local, versionNote(t.Version))
+	var note string
 	switch {
 	case t.Abstract && g.set.IsSlot(t):
-		lead += " It is abstract; elements of this type hold a derived type through " + g.iface(t) + "."
+		note = "It is abstract; elements of this type hold a derived type through " + g.iface(t) + "."
 	case t.Abstract:
-		lead += " It is abstract and only used as a base."
+		note = "It is abstract and only used as a base."
 	case t.Compositor == xsd.CompChoice:
-		lead += " It is a choice; set exactly one field."
+		note = "It is a choice; set exactly one field."
 	}
-	g.doc(f, "", lead, t.Doc)
+	g.doc(f, "", lead, note, t.Doc)
 
 	f.p("type %s struct {\n", id)
 	if t.Base != nil {
 		f.p("\t%s\n", g.embed[t])
 	}
 	for i, fl := range t.Fields {
-		if g.cfg.Docs && (i > 0 || t.Base != nil) && len(fl.Doc) > 0 {
+		if g.cfg.Docs == DocsFull && (i > 0 || t.Base != nil) && summary(fl.Doc) != "" {
 			f.p("\n")
 		}
-		g.doc(f, "\t", "", fl.Doc)
+		note := ""
+		if g.set.IsRaw(fl) {
+			note = "Pruned " + fl.Type.Name.Local + "."
+		}
+		g.doc(f, "\t", "", note, fl.Doc)
 		et, _ := g.fieldType(fl)
 		switch {
 		case fl.IsList():
@@ -440,11 +617,17 @@ func (g *generator) complexType(f *goFile, t *xsd.Type) {
 		case fl.Min == 0 || t.Compositor == xsd.CompChoice:
 			et = "*" + et
 		}
-		f.p("\t%s %s `xml:\"%s\"`\n", ident(fl.Name), et, fl.Name)
+		if ident(fl.Name) == fl.Name {
+			f.p("\t%s %s\n", fl.Name, et) // encoding/xml uses the field name
+		} else {
+			f.p("\t%s %s `xml:\"%s\"`\n", ident(fl.Name), et, fl.Name)
+		}
 	}
 	f.p("}\n\n")
 
-	g.validateComplex(f, t)
+	if g.valid != nil {
+		g.validateComplex(g.valid, t)
+	}
 	for _, fl := range t.Fields {
 		if fl.Default != nil {
 			g.defaultType(f, t, fl)
@@ -460,9 +643,13 @@ func (g *generator) defaultType(f *goFile, t *xsd.Type, fl *xsd.Field) {
 	f.p("type %s %s\n\n", id, base)
 	f.p("// UnmarshalText decodes the value, applying the default to empty text.\n")
 	f.p("func (x *%s) UnmarshalText(b []byte) error {\n\treturn decodeText(b, %q, (*%s)(x))\n}\n\n", id, *fl.Default, base)
-	if validates {
-		f.p("// Validate checks the value against %s.\n", base)
-		f.p("func (x %s) Validate() error { return %s(x).Validate() }\n\n", id, base)
+	if validates && g.valid != nil {
+		g.valid.p("// Validate checks the value against %s.\n", base)
+		g.valid.p("func (x %s) Validate() error { return %s(x).Validate() }\n\n", id, base)
+	}
+	if b := rootBuiltin(fl); g.cfg.FloatPlain && isFloat(b) {
+		f.p("// MarshalText encodes the value without an exponent.\n")
+		f.p("func (x %s) MarshalText() ([]byte, error) { return formatFloat(float64(x), %d), nil }\n\n", id, floatBits(b))
 	}
 	if fl.Builtin == "hexBinary" || fl.Type != nil && fl.Type.Builtin == "hexBinary" {
 		f.p("// MarshalText encodes the value as xs:hexBinary.\n")
@@ -470,46 +657,39 @@ func (g *generator) defaultType(f *goFile, t *xsd.Type, fl *xsd.Field) {
 	}
 }
 
+// validateComplex emits one helper call per field, so the method has a
+// single branch however many fields the type has.
 func (g *generator) validateComplex(f *goFile, t *xsd.Type) {
 	id := g.names[t]
-	f.p("// Validate checks %s against the schema's constraints.\n", id)
-	f.p("func (x *%s) Validate() error {\n\tif x == nil {\n\t\treturn nil\n\t}\n", id)
+	var checks []string
 	if t.Base != nil {
-		f.p("\tif err := x.%s.Validate(); err != nil {\n\t\treturn err\n\t}\n", g.embed[t])
+		checks = append(checks, "x."+g.embed[t]+".Validate()")
 	}
 	choice := t.Compositor == xsd.CompChoice
-	if choice {
-		f.p("\tset := 0\n")
-	}
+	var present []string
 	for _, fl := range t.Fields {
 		name := ident(fl.Name)
 		_, validates := g.fieldType(fl)
 		switch {
 		case fl.IsList():
-			if choice {
-				f.p("\tif len(x.%s) > 0 {\n\t\tset++\n\t}\n", name)
-				if fl.Min > 1 || fl.Max != xsd.Unbounded {
-					f.p("\tif len(x.%s) > 0 {\n\t\tif err := checkCount(%q, len(x.%s), %d, %d); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n",
-						name, fl.Name, name, fl.Min, fl.Max)
-				}
-			} else if fl.Min > 0 || fl.Max != xsd.Unbounded {
-				f.p("\tif err := checkCount(%q, len(x.%s), %d, %d); err != nil {\n\t\treturn err\n\t}\n", fl.Name, name, fl.Min, fl.Max)
+			present = append(present, fmt.Sprintf("len(x.%s) > 0", name))
+			switch {
+			case choice && (fl.Min > 1 || fl.Max != xsd.Unbounded):
+				checks = append(checks, fmt.Sprintf("checkCountIfAny(%q, len(x.%s), %d, %d)", fl.Name, name, fl.Min, fl.Max))
+			case !choice && (fl.Min > 0 || fl.Max != xsd.Unbounded):
+				checks = append(checks, fmt.Sprintf("checkCount(%q, len(x.%s), %d, %d)", fl.Name, name, fl.Min, fl.Max))
 			}
 			if validates {
-				f.imports["fmt"] = true
-				f.p("\tfor i := range x.%s {\n\t\tif err := x.%s[i].Validate(); err != nil {\n\t\t\treturn wrapErr(fmt.Sprintf(\"%s[%%d]\", i), err)\n\t\t}\n\t}\n",
-					name, name, fl.Name)
+				checks = append(checks, fmt.Sprintf("validEach(%q, x.%s)", fl.Name, name))
 			}
 		case fl.Min == 0 || choice:
-			if choice {
-				f.p("\tif x.%s != nil {\n\t\tset++\n\t}\n", name)
-			}
+			present = append(present, fmt.Sprintf("x.%s != nil", name))
 			if validates {
-				f.p("\tif x.%s != nil {\n\t\tif err := x.%s.Validate(); err != nil {\n\t\t\treturn wrapErr(%q, err)\n\t\t}\n\t}\n", name, name, fl.Name)
+				checks = append(checks, fmt.Sprintf("wrapErr(%q, validOpt(x.%s))", fl.Name, name))
 			}
 		default:
 			if validates {
-				f.p("\tif err := x.%s.Validate(); err != nil {\n\t\treturn wrapErr(%q, err)\n\t}\n", name, fl.Name)
+				checks = append(checks, fmt.Sprintf("wrapErr(%q, x.%s.Validate())", fl.Name, name))
 			}
 		}
 	}
@@ -518,15 +698,26 @@ func (g *generator) validateComplex(f *goFile, t *xsd.Type) {
 		for _, fl := range t.Fields {
 			opts = append(opts, fl.Name)
 		}
-		f.p("\tif set != 1 {\n\t\treturn invalidf(\"exactly one of %s must be set, found %%d\", set)\n\t}\n", strings.Join(opts, ", "))
+		checks = append(checks, fmt.Sprintf("checkChoice(%q, %s)", strings.Join(opts, ", "), strings.Join(present, ", ")))
 	}
-	f.p("\treturn nil\n}\n\n")
+
+	f.p("// Validate checks %s against the schema's constraints.\n", id)
+	f.p("func (x *%s) Validate() error {\n\tif x == nil {\n\t\treturn nil\n\t}\n", id)
+	switch len(checks) {
+	case 0:
+		f.p("\treturn nil\n")
+	case 1:
+		f.p("\treturn %s\n", checks[0])
+	default:
+		f.p("\treturn firstErr(\n\t\t%s,\n\t)\n", strings.Join(checks, ",\n\t\t"))
+	}
+	f.p("}\n\n")
 }
 
 // --- simple.go ------------------------------------------------------------
 
 func (g *generator) simpleFile() *goFile {
-	f := g.newFile()
+	f := g.simple
 	for _, t := range g.set.Types {
 		if t.Simple {
 			g.simpleType(f, t)
@@ -575,18 +766,96 @@ func isString(builtin string) bool {
 
 func (g *generator) simpleType(f *goFile, t *xsd.Type) {
 	id := g.names[t]
-	g.doc(f, "", fmt.Sprintf("%s is the XSD simpleType %s%s.", id, t.Name.Local, versionNote(t.Version)), t.Doc)
+	note := ""
+	if n := len(t.Enums); n > 0 && !g.enumConsts(t) {
+		note = fmt.Sprintf("It has %d values; constants are omitted.", n)
+	}
+	g.doc(f, "", fmt.Sprintf("%s is the XSD simpleType %s%s.", id, t.Name.Local, versionNote(t.Version)), note, t.Doc)
 	f.p("type %s %s\n\n", id, g.underlying(t))
 
-	if len(t.Enums) > 0 {
-		f.p("const (\n")
-		for _, e := range t.Enums {
-			g.doc(f, "\t", "", e.Doc)
-			f.p("\t%s %s = %q\n", enumConst(id, e.Value), id, e.Value)
+	if g.enumConsts(t) {
+		cf := f
+		if len(t.Enums) > codeListMin {
+			cf = g.codes
 		}
-		f.p(")\n\n")
+		if g.cfg.Docs != DocsNone {
+			cf.p("// %s values.\n", id)
+		}
+		cf.p("const (\n")
+		for _, e := range t.Enums {
+			if g.cfg.Docs == DocsCompact {
+				c := ""
+				if sum := summary(e.Doc); sum != "" {
+					c = " // " + sum
+				}
+				cf.p("\t%s %s = %q%s\n", enumConst(id, e.Value), id, e.Value, c)
+				continue
+			}
+			g.doc(cf, "\t", "", "", e.Doc)
+			cf.p("\t%s %s = %q\n", enumConst(id, e.Value), id, e.Value)
+		}
+		cf.p(")\n\n")
 	}
 
+	norm := ""
+	if t.Builtin == "string" {
+		norm = map[string]string{"replace": "replaceSpace", "collapse": "collapseSpace"}[t.WhiteSpace()]
+	}
+	if norm != "" {
+		f.p("// UnmarshalText applies the whiteSpace=%q facet.\n", t.WhiteSpace())
+		f.p("func (x *%s) UnmarshalText(b []byte) error {\n\t*x = %s(%s(string(b)))\n\treturn nil\n}\n\n", id, id, norm)
+	}
+	if t.Builtin == "hexBinary" {
+		f.p("// MarshalText encodes the value as xs:hexBinary.\n")
+		f.p("func (x %s) MarshalText() ([]byte, error) { return hexMarshal(x) }\n\n", id)
+		f.p("// UnmarshalText decodes xs:hexBinary text.\n")
+		f.p("func (x *%s) UnmarshalText(b []byte) error { return hexUnmarshal((*[]byte)(x), b) }\n\n", id)
+	}
+	if g.cfg.FloatPlain && isFloat(t.Builtin) {
+		f.p("// MarshalText encodes the value without an exponent.\n")
+		f.p("func (x %s) MarshalText() ([]byte, error) { return formatFloat(float64(x), %d), nil }\n\n", id, floatBits(t.Builtin))
+	}
+	if g.valid != nil {
+		g.validateSimple(g.valid, t, norm)
+	}
+}
+
+// enumTable returns the name of the sorted table holding t's enum values.
+// Enums with the same values share one table.
+func (g *generator) enumTable(t *xsd.Type) string {
+	var vals []string
+	for _, e := range t.Enums {
+		vals = append(vals, e.Value)
+	}
+	sort.Strings(vals)
+	vals = slices.Compact(vals)
+	key := strings.Join(vals, "\x00")
+	if name, ok := g.enumTables[key]; ok {
+		return name
+	}
+	name := "values" + g.names[t]
+	g.enumTables[key] = name
+	f := g.valid
+	f.p("var %s = []string{", name)
+	line := 0
+	for _, v := range vals {
+		q := strconv.Quote(v) + ","
+		if line == 0 || line+len(q) > 96 {
+			f.p("\n\t")
+			line = 8
+		} else {
+			f.p(" ")
+			line++
+		}
+		f.p("%s", q)
+		line += len(q)
+	}
+	f.p("\n}\n\n")
+	return name
+}
+
+func (g *generator) validateSimple(f *goFile, t *xsd.Type, norm string) {
+	id := g.names[t]
 	var pats []xsd.GoPattern
 	for _, p := range t.Facets.Patterns {
 		gp, err := xsd.TranslatePattern(p)
@@ -596,39 +865,25 @@ func (g *generator) simpleType(f *goFile, t *xsd.Type) {
 		}
 		pats = append(pats, gp)
 	}
-	if len(pats) > 0 {
-		f.imports["regexp"] = true
-		for i, gp := range pats {
-			f.p("var rx%s%d = regexp.MustCompile(%q)\n", id, i, gp.Expr)
-		}
-		f.p("\n")
+	table := ""
+	if len(t.Enums) > 0 {
+		table = g.enumTable(t)
 	}
 
 	hex := t.Builtin == "hexBinary"
 	str := isString(t.Builtin)
 	fc := t.Facets
 
-	f.p("// Validate checks the value against the type's facets.\n")
+	f.p("// Validate checks the value against the facets of %s.\n", t.Name.Local)
 	f.p("func (x %s) Validate() error {\n", id)
-	norm := ""
-	if t.Builtin == "string" {
-		norm = map[string]string{"replace": "replaceSpace", "collapse": "collapseSpace"}[t.WhiteSpace()]
-	}
 	if norm != "" {
 		f.p("\tx = %s(%s(string(x)))\n", id, norm)
 	}
 	if t.SimpleBase != nil {
 		f.p("\tif err := %s(x).Validate(); err != nil {\n\t\treturn err\n\t}\n", g.names[t.SimpleBase])
 	}
-	if len(t.Enums) > 0 {
-		f.p("\tswitch x {\n\tcase ")
-		for i, e := range t.Enums {
-			if i > 0 {
-				f.p(",\n\t\t")
-			}
-			f.p("%s", enumConst(id, e.Value))
-		}
-		f.p(":\n\tdefault:\n\t\treturn invalidf(\"%%q is not a valid %s value\", string(x))\n\t}\n", t.Name.Local)
+	if table != "" {
+		f.p("\tif !inList(%s, string(x)) {\n\t\treturn invalidf(\"%%q is not a valid %s value\", string(x))\n\t}\n", table, t.Name.Local)
 	}
 
 	if fc.Length != nil || fc.MinLength != nil || fc.MaxLength != nil {
@@ -656,8 +911,8 @@ func (g *generator) simpleType(f *goFile, t *xsd.Type) {
 			g.errs = append(g.errs, t.Name.Local+": pattern facet on non-string type xs:"+t.Builtin)
 		}
 		var conds []string
-		for i := range pats {
-			conds = append(conds, fmt.Sprintf("rx%s%d.MatchString(string(x))", id, i))
+		for _, gp := range pats {
+			conds = append(conds, fmt.Sprintf("matchPattern(%q, string(x))", gp.Expr))
 		}
 		f.p("\tif !(%s) {\n\t\treturn invalidf(\"%%q does not match the pattern for %s\", string(x))\n\t}\n",
 			strings.Join(conds, " || "), t.Name.Local)
@@ -681,18 +936,6 @@ func (g *generator) simpleType(f *goFile, t *xsd.Type) {
 	bound(fc.MinExclusive, ">", "must be greater than")
 	bound(fc.MaxExclusive, "<", "must be less than")
 	f.p("\treturn nil\n}\n\n")
-
-	if norm != "" {
-		f.p("// UnmarshalText applies the whiteSpace=%q facet.\n", t.WhiteSpace())
-		f.p("func (x *%s) UnmarshalText(b []byte) error {\n\t*x = %s(%s(string(b)))\n\treturn nil\n}\n\n", id, id, norm)
-	}
-
-	if hex {
-		f.p("// MarshalText encodes the value as xs:hexBinary.\n")
-		f.p("func (x %s) MarshalText() ([]byte, error) { return hexMarshal(x) }\n\n", id)
-		f.p("// UnmarshalText decodes xs:hexBinary text.\n")
-		f.p("func (x *%s) UnmarshalText(b []byte) error { return hexUnmarshal((*[]byte)(x), b) }\n\n", id)
-	}
 }
 
 // --- poly.go --------------------------------------------------------------
@@ -711,7 +954,7 @@ func (g *generator) polyFile() *goFile {
 		} else {
 			lead += " No implementations were generated; add messages that use a derived type."
 		}
-		g.doc(f, "", lead, nil)
+		g.doc(f, "", "", lead, nil)
 		f.p("type %s interface {\n\tpolyValue\n\tis%s()\n}\n\n", g.iface(s), id)
 		f.p("func (*%s) is%s() {}\n\n", id, id)
 	}

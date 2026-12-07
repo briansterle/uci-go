@@ -136,7 +136,7 @@ func main() {
 		}
 		m, err := uci.DecodeMessage(data)
 		if err == nil {
-			err = m.Validate()
+			err = validate(m)
 		}
 		var out []byte
 		if err == nil {
@@ -159,21 +159,47 @@ func main() {
 }
 `
 
+const validateOn = `package main
+
+import "rt/uci"
+
+func validate(m uci.Message) error { return m.Validate() }
+`
+
+const validateOff = `package main
+
+import "rt/uci"
+
+func validate(uci.Message) error { return nil }
+`
+
 type e2e struct {
 	t      *testing.T
 	schema *xsd.Schema
 	dir    string // scratch module root
-	set    *gen.Set
+
+	// set is the full closure, used for samples. The generated package may
+	// prune parts of it.
+	set *gen.Set
 }
 
 func newE2E(t *testing.T, s *xsd.Schema, msgs []string) *e2e {
+	t.Helper()
+	return newE2EWith(t, s, msgs, gen.Config{Package: "uci", MaxEnumConsts: -1}, nil)
+}
+
+func newE2EWith(t *testing.T, s *xsd.Schema, msgs []string, cfg gen.Config, exclude []string) *e2e {
 	t.Helper()
 	selected, err := gen.ResolveMessages(s, msgs, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	set := gen.Closure(selected)
-	files, err := gen.Generate(s, set, gen.Config{Package: "uci", Docs: true})
+	genSet, err := gen.ClosureExcluding(selected, exclude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := gen.Generate(s, genSet, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,10 +208,15 @@ func newE2E(t *testing.T, s *xsd.Schema, msgs []string) *e2e {
 	must(t, os.MkdirAll(filepath.Join(dir, "roundtrip"), 0o755))
 	must(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module rt\n\ngo 1.24\n"), 0o644))
 	must(t, os.WriteFile(filepath.Join(dir, "roundtrip", "main.go"), []byte(roundtripMain), 0o644))
+	vsrc := validateOn
+	if cfg.NoValidate {
+		vsrc = validateOff
+	}
+	must(t, os.WriteFile(filepath.Join(dir, "roundtrip", "validate.go"), []byte(vsrc), 0o644))
 	for name, src := range files {
 		must(t, os.WriteFile(filepath.Join(dir, "uci", name), src, 0o644))
 	}
-	t.Logf("generated %d messages, %d types, %d slots", len(set.Messages), len(set.Types), len(set.Slots))
+	t.Logf("generated %d messages, %d types, %d slots, %d pruned", len(genSet.Messages), len(genSet.Types), len(genSet.Slots), len(genSet.Pruned))
 	return &e2e{t: t, schema: s, dir: dir, set: set}
 }
 
@@ -392,6 +423,39 @@ func TestRoundTripSelectedMessages(t *testing.T) {
 		t.Fatal("hand-built message was not written")
 	}
 	e.xmllint(handbuilt)
+}
+
+// TestCompactPruned generates a lean package (no validation, no docs, capped
+// enum constants, plain floats, pruned subtrees) and round-trips samples
+// built from the full closure through it.
+func TestCompactPruned(t *testing.T) {
+	s := loadSchema(t)
+	cfg := gen.Config{Package: "uci", Docs: gen.DocsNone, NoValidate: true, MaxEnumConsts: 0, FloatPlain: true, Index: true}
+	exclude := []string{"KinematicsType", "RelativePositionType", "EntitySignalSummaryType", "StrengthType", "DataLinkIdentifierPET", "OpZoneWeatherType", "PlatformStatusType", "IFF_*"}
+	e := newE2EWith(t, s, []string{"Entity", "PositionReport", "OpZone"}, cfg, exclude)
+	e.run("go", "vet", "./...")
+	in := e.samples(4)
+	e.xmllint(in)
+	out := e.roundTrip(in)
+	e.xmllint(out)
+	e.compare(in, out)
+
+	src, err := os.ReadFile("testdata/compact_test.go.txt")
+	must(t, err)
+	must(t, os.WriteFile(filepath.Join(e.dir, "uci", "compact_test.go"), src, 0o644))
+	e.run("go", "test", "./uci/")
+}
+
+// TestCompactDocs checks that compact docs and validation still compile and
+// round-trip.
+func TestCompactDocs(t *testing.T) {
+	s := loadSchema(t)
+	cfg := gen.Config{Package: "uci", Docs: gen.DocsCompact, MaxEnumConsts: 40, Index: true}
+	e := newE2EWith(t, s, []string{"Entity", "OpZone"}, cfg, nil)
+	e.run("go", "vet", "./...")
+	in := e.samples(2)
+	out := e.roundTrip(in)
+	e.compare(in, out)
 }
 
 // TestLegacySchema covers constructs outside the USSDS that are still valid XSD: element

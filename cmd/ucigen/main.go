@@ -120,8 +120,49 @@ func runGen(args []string) error {
 	pairs := fs.Bool("pairs", false, "add the partner of Command-2, ActionRequest-2 and DataRequest-2 messages")
 	out := fs.String("out", "", "output directory (required)")
 	pkg := fs.String("pkg", "", "Go package name (default: base name of -out)")
-	docs := fs.Bool("docs", true, "copy schema annotations into doc comments")
+	docs := fs.String("docs", "full", "doc comments from schema annotations: full, compact or none (true and false also work)")
+	validate := fs.String("validate", "full", "Validate methods: full or none")
+	maxConsts := fs.Int("max-enum-consts", -1, "omit the constants of enums with more values than this; -1 keeps all")
+	floatFmt := fs.String("float-format", "default", "float encoding: default (Go's %g) or plain (no exponents, INF for infinities)")
+	index := fs.Bool("index", false, "write TYPES.txt, a one-line-per-field index of the package")
+	preset := fs.String("preset", "", "llm: -docs=none -max-enum-consts=40 -index, unless set explicitly")
+	var exclude listFlag
+	fs.Var(&exclude, "exclude-types", "glob patterns of complex types whose optional fields hold RawXML (repeatable)")
+	pruneFile := fs.String("prune-file", "", "file of -exclude-types patterns, # comments allowed")
 	fs.Parse(args)
+
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	switch *preset {
+	case "":
+	case "llm":
+		if !set["docs"] {
+			*docs = "none"
+		}
+		if !set["max-enum-consts"] {
+			*maxConsts = 40
+		}
+		if !set["index"] {
+			*index = true
+		}
+	default:
+		return fmt.Errorf("unknown preset %q; want llm", *preset)
+	}
+	docMode, err := gen.ParseDocMode(*docs)
+	if err != nil {
+		return err
+	}
+	if *validate != "full" && *validate != "none" {
+		return fmt.Errorf("unknown validate mode %q; want full or none", *validate)
+	}
+	if *floatFmt != "default" && *floatFmt != "plain" {
+		return fmt.Errorf("unknown float format %q; want default or plain", *floatFmt)
+	}
+	if *pruneFile != "" {
+		if err := readMessageFile(*pruneFile, &exclude); err != nil {
+			return err
+		}
+	}
 
 	if *out == "" {
 		return errors.New("-out is required")
@@ -148,7 +189,10 @@ func runGen(args []string) error {
 	if err != nil {
 		return err
 	}
-	set := gen.Closure(selected)
+	closure, err := gen.ClosureExcluding(selected, exclude)
+	if err != nil {
+		return err
+	}
 
 	if *pkg == "" {
 		abs, _ := filepath.Abs(*out)
@@ -159,10 +203,14 @@ func runGen(args []string) error {
 			return r
 		}, filepath.Base(abs)))
 	}
-	files, err := gen.Generate(s, set, gen.Config{
-		Package: *pkg,
-		Docs:    *docs,
-		Command: "ucigen " + strings.Join(genArgsForHeader(args), " "),
+	files, err := gen.Generate(s, closure, gen.Config{
+		Package:       *pkg,
+		Docs:          docMode,
+		NoValidate:    *validate == "none",
+		MaxEnumConsts: *maxConsts,
+		FloatPlain:    *floatFmt == "plain",
+		Index:         *index,
+		Command:       "ucigen " + strings.Join(genArgsForHeader(args), " "),
 	})
 	if err != nil {
 		return err
@@ -175,8 +223,28 @@ func runGen(args []string) error {
 			return err
 		}
 	}
-	fmt.Fprintf(os.Stderr, "ucigen: %d message(s), %d type(s), %d polymorphic slot(s) -> %s\n",
-		len(set.Messages), len(set.Types), len(set.Slots), *out)
+	if err := removeStale(*out, files); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "ucigen: %d message(s), %d type(s), %d polymorphic slot(s), %d pruned -> %s\n",
+		len(closure.Messages), len(closure.Types), len(closure.Slots), len(closure.Pruned), *out)
+	return nil
+}
+
+// generatedFiles are the files gen may write. Ones a run does not write are
+// removed, so switching flags does not leave stale declarations behind.
+var generatedFiles = []string{"messages.go", "types.go", "simple.go", "codelists.go", "validate.go", "poly.go", "runtime.go", "TYPES.txt"}
+
+func removeStale(dir string, files map[string][]byte) error {
+	for _, name := range generatedFiles {
+		if _, ok := files[name]; ok {
+			continue
+		}
+		err := os.Remove(filepath.Join(dir, name))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -186,7 +254,7 @@ func genArgsForHeader(args []string) []string {
 	var out []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if (a == "-schema" || a == "-I" || a == "-out") && i+1 < len(args) {
+		if (a == "-schema" || a == "-I" || a == "-out" || a == "-prune-file") && i+1 < len(args) {
 			out = append(out, a, filepath.Base(args[i+1]))
 			i++
 			continue
@@ -201,10 +269,35 @@ func runList(args []string) error {
 	var sf schemaFlags
 	sf.register(fs)
 	match := fs.String("match", "", "only list messages whose name contains this text")
+	var msgs listFlag
+	fs.Var(&msgs, "messages", "with -closure-breakdown, the message set to analyze")
+	breakdown := fs.Bool("closure-breakdown", false, "rank the types -exclude-types could prune from the -messages closure")
+	top := fs.Int("top", 30, "with -closure-breakdown, how many types to show; 0 shows all")
 	fs.Parse(args)
 	s, err := sf.load()
 	if err != nil {
 		return err
+	}
+	if *breakdown {
+		if len(msgs) == 0 {
+			return errors.New("-closure-breakdown needs -messages")
+		}
+		selected, err := gen.ResolveMessages(s, msgs, false)
+		if err != nil {
+			return err
+		}
+		total := len(gen.Closure(selected).Types)
+		cands := gen.PruneCandidates(selected)
+		if *top > 0 && len(cands) > *top {
+			cands = cands[:*top]
+		}
+		w := bufio.NewWriter(os.Stdout)
+		defer w.Flush()
+		fmt.Fprintf(w, "%d types in the closure. Excluding one type alone removes:\n", total)
+		for _, c := range cands {
+			fmt.Fprintf(w, "%5d  %s\n", c.Removed, c.Type.Name.Local)
+		}
+		return nil
 	}
 	w := bufio.NewWriter(os.Stdout)
 	defer w.Flush()
