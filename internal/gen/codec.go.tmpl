@@ -25,6 +25,34 @@ func AppendMessage(b []byte, m Message) ([]byte, error) {
 	return e.b, nil
 }
 
+// EncodeMessageIndent is EncodeMessage with each element on a new line that
+// starts with prefix and one copy of indent per level of nesting. The output
+// is byte-for-byte what xml.MarshalIndent(m, prefix, indent) returns.
+func EncodeMessageIndent(m Message, prefix, indent string) ([]byte, error) {
+	return AppendMessageIndent(make([]byte, 0, 8192), m, prefix, indent)
+}
+
+// AppendMessageIndent appends the indented XML encoding of m to b.
+func AppendMessageIndent(b []byte, m Message, prefix, indent string) ([]byte, error) {
+	e := encoder{b: b, prefix: prefix, indent: indent, pretty: prefix != "" || indent != ""}
+	m.encodeRoot(&e)
+	if e.err != nil {
+		return b, e.err
+	}
+{{- if .Raw}}
+	if e.sawRaw {
+		// Pruned content keeps its own whitespace, which encoding/xml
+		// interleaves with indentation; let it lay out the whole message.
+		out, err := xml.MarshalIndent(m, prefix, indent)
+		if err != nil {
+			return b, err
+		}
+		return append(b, out...), nil
+	}
+{{- end}}
+	return e.b, nil
+}
+
 // DecodeMessage decodes one XML message of any generated type. It does not
 // validate the result; call Validate for that.
 //
@@ -58,6 +86,69 @@ func DecodeMessage(data []byte) (Message, error) {
 type encoder struct {
 	b   []byte
 	err error
+
+	// Indentation, laid out as encoding/xml does.
+	pretty         bool
+	prefix, indent string
+	depth          int
+	indentedIn     bool // the last tag written was a start tag
+	putNewline     bool // a line has been written
+	pad            []byte
+{{- if .Raw}}
+	sawRaw         bool // a RawXML element was written
+{{- end}}
+}
+
+// writeIndent mirrors encoding/xml's printer: a start tag goes on a new
+// line, and an end tag goes on a new line unless its element has no child
+// elements.
+func (e *encoder) writeIndent(delta int) {
+	if delta < 0 {
+		e.depth--
+		if e.indentedIn {
+			e.indentedIn = false
+			return
+		}
+		e.indentedIn = false
+	}
+	// pad holds "\n", the prefix and the indent repeated, so one append
+	// writes a whole line start.
+	n := 1 + len(e.prefix) + e.depth*len(e.indent)
+	for len(e.pad) < n {
+		if len(e.pad) == 0 {
+			e.pad = append(append(e.pad, '\n'), e.prefix...)
+		}
+		e.pad = append(e.pad, e.indent...)
+		if e.indent == "" {
+			break
+		}
+	}
+	from := 1
+	if e.putNewline {
+		from = 0
+	}
+	e.putNewline = true
+	e.b = append(e.b, e.pad[from:n]...)
+	if delta > 0 {
+		e.depth++
+		e.indentedIn = true
+	}
+}
+
+// start writes a start tag.
+func (e *encoder) start(tag string) {
+	if e.pretty {
+		e.writeIndent(1)
+	}
+	e.b = append(e.b, tag...)
+}
+
+// end writes an end tag.
+func (e *encoder) end(tag string) {
+	if e.pretty {
+		e.writeIndent(-1)
+	}
+	e.b = append(e.b, tag...)
 }
 
 func (e *encoder) fail(err error) {
@@ -66,19 +157,19 @@ func (e *encoder) fail(err error) {
 	}
 }
 
-func (e *encoder) open(name string) {
-	e.b = append(e.b, '<')
-	e.b = append(e.b, name...)
-	e.b = append(e.b, '>')
-}
-
 func (e *encoder) close(name string) {
+	if e.pretty {
+		e.writeIndent(-1)
+	}
 	e.b = append(e.b, '<', '/')
 	e.b = append(e.b, name...)
 	e.b = append(e.b, '>')
 }
 
 func (e *encoder) openRoot(name string) {
+	if e.pretty {
+		e.writeIndent(1)
+	}
 	e.b = append(e.b, '<')
 	e.b = append(e.b, name...)
 	e.b = append(e.b, ` xmlns="`...)
@@ -626,6 +717,10 @@ func rangeErr(fn, t string) error {
 {{if .Raw}}
 func encRaw(e *encoder, open, close string, r *RawXML) {
 	name := open[1 : len(open)-1]
+	if e.pretty {
+		e.sawRaw = true
+		return
+	}
 	var buf bytes.Buffer
 	enc := xml.NewEncoder(&buf)
 	if err := enc.EncodeElement(r, xml.StartElement{Name: xml.Name{Local: name}}); err != nil {
@@ -710,9 +805,9 @@ func decRaws(d *decoder, p *[]RawXML) {
 }
 {{end}}
 func encStr[T ~string](e *encoder, open, close string, v T) {
-	e.b = append(e.b, open...)
+	e.start(open)
 	e.escape(string(v))
-	e.b = append(e.b, close...)
+	e.end(close)
 }
 
 func encStrOpt[T ~string](e *encoder, open, close string, v *T) {
@@ -746,9 +841,9 @@ func decStrs[S ~[]T, T ~string](d *decoder, p *S) {
 }
 
 func encInt[T ~int8 | ~int16 | ~int32 | ~int64](e *encoder, open, close string, v T) {
-	e.b = append(e.b, open...)
+	e.start(open)
 	e.b = strconv.AppendInt(e.b, int64(v), 10)
-	e.b = append(e.b, close...)
+	e.end(close)
 }
 
 func encIntOpt[T ~int8 | ~int16 | ~int32 | ~int64](e *encoder, open, close string, v *T) {
@@ -787,9 +882,9 @@ func decInts[S ~[]T, T ~int8 | ~int16 | ~int32 | ~int64](d *decoder, p *S) {
 }
 
 func encUint[T ~uint8 | ~uint16 | ~uint32 | ~uint64](e *encoder, open, close string, v T) {
-	e.b = append(e.b, open...)
+	e.start(open)
 	e.b = strconv.AppendUint(e.b, uint64(v), 10)
-	e.b = append(e.b, close...)
+	e.end(close)
 }
 
 func encUintOpt[T ~uint8 | ~uint16 | ~uint32 | ~uint64](e *encoder, open, close string, v *T) {
@@ -828,9 +923,9 @@ func decUints[S ~[]T, T ~uint8 | ~uint16 | ~uint32 | ~uint64](d *decoder, p *S) 
 }
 
 func encFloat64[T ~float64](e *encoder, open, close string, v T) {
-	e.b = append(e.b, open...)
+	e.start(open)
 	e.b = strconv.AppendFloat(e.b, float64(v), 'g', -1, 64)
-	e.b = append(e.b, close...)
+	e.end(close)
 }
 
 func encFloat64Opt[T ~float64](e *encoder, open, close string, v *T) {
@@ -866,9 +961,9 @@ func decFloat64s[S ~[]T, T ~float64](d *decoder, p *S) {
 }
 
 func encFloat32[T ~float32](e *encoder, open, close string, v T) {
-	e.b = append(e.b, open...)
+	e.start(open)
 	e.b = strconv.AppendFloat(e.b, float64(v), 'g', -1, 32)
-	e.b = append(e.b, close...)
+	e.end(close)
 }
 
 func encFloat32Opt[T ~float32](e *encoder, open, close string, v *T) {
@@ -904,9 +999,9 @@ func decFloat32s[S ~[]T, T ~float32](d *decoder, p *S) {
 }
 
 func encBool[T ~bool](e *encoder, open, close string, v T) {
-	e.b = append(e.b, open...)
+	e.start(open)
 	e.b = strconv.AppendBool(e.b, bool(v))
-	e.b = append(e.b, close...)
+	e.end(close)
 }
 
 func encBoolOpt[T ~bool](e *encoder, open, close string, v *T) {
@@ -947,9 +1042,9 @@ func encText[T encoding.TextMarshaler](e *encoder, open, close string, v T) {
 		e.fail(err)
 		return
 	}
-	e.b = append(e.b, open...)
+	e.start(open)
 	e.escape(string(text))
-	e.b = append(e.b, close...)
+	e.end(close)
 }
 
 func encTextOpt[T encoding.TextMarshaler](e *encoder, open, close string, v *T) {
@@ -999,9 +1094,9 @@ func encElem[T any, P interface {
 	*T
 	xmlCodec
 }](e *encoder, open, close string, v P) {
-	e.b = append(e.b, open...)
+	e.start(open)
 	v.encodeXML(e)
-	e.b = append(e.b, close...)
+	e.end(close)
 }
 
 func encElemOpt[T any, P interface {
@@ -1058,6 +1153,9 @@ func encPoly[T polyValue](e *encoder, open, close string, p *Poly[T]) {
 		e.fail(fmt.Errorf("%s: %s is abstract and cannot be sent", name, tn))
 		return
 	}
+	if e.pretty {
+		e.writeIndent(1)
+	}
 	e.b = append(e.b, '<')
 	e.b = append(e.b, name...)
 	e.b = append(e.b, ` xmlns:xsi="`+xsiNamespace+`" xmlns:uci="`...)
@@ -1066,7 +1164,7 @@ func encPoly[T polyValue](e *encoder, open, close string, p *Poly[T]) {
 	e.escape(tn)
 	e.b = append(e.b, `">`...)
 	any(p.Value).(xmlCodec).encodeXML(e)
-	e.b = append(e.b, close...)
+	e.end(close)
 }
 
 func encPolyOpt[T polyValue](e *encoder, open, close string, p *Poly[T]) {

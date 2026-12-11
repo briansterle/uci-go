@@ -212,6 +212,23 @@ func sameAsStd(data []byte, m uci.Message) error {
 		}
 		return fmt.Errorf("EncodeMessage and xml.Marshal differ at byte %d: %q vs %q", i, tailAt(fast, i), tailAt(slow, i))
 	}
+	for _, ind := range [][2]string{{"", "  "}, {"> ", "\t"}, {"#", ""}} {
+		fast, err := uci.EncodeMessageIndent(m, ind[0], ind[1])
+		if err != nil {
+			return err
+		}
+		slow, err := xml.MarshalIndent(m, ind[0], ind[1])
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(fast, slow) {
+			i := 0
+			for i < len(fast) && i < len(slow) && fast[i] == slow[i] {
+				i++
+			}
+			return fmt.Errorf("EncodeMessageIndent(%q, %q) and xml.MarshalIndent differ at byte %d: %q vs %q", ind[0], ind[1], i, tailAt(fast, i), tailAt(slow, i))
+		}
+	}
 	return nil
 }
 

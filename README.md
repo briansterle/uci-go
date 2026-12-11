@@ -135,7 +135,7 @@ Pruning replaces a field's generated type with `RawXML`, which keeps the element
 | `simple.go` | Named simple types, enum constants, facet checks |
 | `codelists.go` | Constants of enums with more than 50 values, such as country codes |
 | `validate.go` | `Validate()` methods, enum value tables, `ValidationError` and helpers |
-| `codec.go` | Generated XML encoder and decoder: `EncodeMessage`, `AppendMessage`, and the decoder behind `DecodeMessage` |
+| `codec.go` | Generated XML encoder and decoder: `EncodeMessage`, `AppendMessage`, their `Indent` variants, and the decoder behind `DecodeMessage` |
 | `poly.go` | Interfaces and the `xsi:type` registry for polymorphic slots |
 | `runtime.go` | `DecodeMessage`, `Poly`, `Ptr`, `RawXML` and helpers |
 | `TYPES.txt` | With `-index`: every struct and its fields, one line each |
@@ -194,6 +194,13 @@ data, err := xml.Marshal(msg)
 
 `uci.EncodeMessage(msg)` returns the same bytes as `xml.Marshal(msg)`, about 10x faster. `uci.AppendMessage(buf, msg)` appends to a buffer you reuse.
 
+For indented output, such as logs or golden files, pick the format per call:
+
+```go
+data, err := uci.EncodeMessageIndent(msg, "", "  ")      // same bytes as xml.MarshalIndent
+buf, err = uci.AppendMessageIndent(buf[:0], msg, "", "  ")
+```
+
 Receiving:
 
 ```go
@@ -234,7 +241,7 @@ Measured on an Apple M-series machine with Go 1.26, against `encoding/xml` on th
 | `OpZone` (9 KB) | 125 µs | 9.1 µs (14x) | 23 µs | 2.3 µs (10x) |
 | `PositionReport` (5 KB) | 73 µs | 5.2 µs (14x) | 13 µs | 1.4 µs (10x) |
 
-Decoding allocates about 15x less and encoding allocates once. Tokenizing takes about half the decode time and float formatting about half the encode time, so further large gains are unlikely without changing the output.
+Indented encoding is 8–9x faster than `xml.MarshalIndent`. Decoding allocates about 15x less and encoding allocates once. A message with pruned `RawXML` content falls back to `xml.MarshalIndent` for indented output, because encoding/xml mixes that content's own whitespace into the layout. Tokenizing takes about half the decode time and float formatting about half the encode time, so further large gains are unlikely without changing the output.
 
 ```sh
 UCIGEN_BENCH=$PWD/bench.txt UCIGEN_BENCH_COUNT=6 go test ./internal/e2e -run Benchmarks -v

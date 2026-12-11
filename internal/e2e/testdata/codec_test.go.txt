@@ -114,9 +114,27 @@ func TestEncodeMatchesStd(t *testing.T) {
 	if !bytes.Equal(fast, std) {
 		t.Fatalf("differ:\n%s\n%s", fast, std)
 	}
+	for _, ind := range [][2]string{{"", "  "}, {"> ", "\t"}} {
+		fast, err := uci.EncodeMessageIndent(m, ind[0], ind[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		std, err := xml.MarshalIndent(m, ind[0], ind[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(fast, std) {
+			t.Fatalf("indent %q differs:\n%s\n%s", ind, fast, std)
+		}
+	}
 	buf := []byte("prefix")
 	out, err := uci.AppendMessage(buf, m)
 	if err != nil || !bytes.Equal(out[6:], std) || string(out[:6]) != "prefix" {
 		t.Fatal("AppendMessage did not append")
+	}
+	pretty, _ := xml.MarshalIndent(m, "", "  ")
+	out, err = uci.AppendMessageIndent([]byte("prefix"), m, "", "  ")
+	if err != nil || !bytes.Equal(out[6:], pretty) || string(out[:6]) != "prefix" {
+		t.Fatal("AppendMessageIndent did not append")
 	}
 }

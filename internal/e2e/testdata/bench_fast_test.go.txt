@@ -31,3 +31,17 @@ func benchFastEncode(b *testing.B, s sampleFile) {
 		}
 	})
 }
+
+func benchFastEncodeIndent(b *testing.B, s sampleFile) {
+	b.Run("fast/"+s.name, func(b *testing.B) {
+		b.SetBytes(int64(len(s.data)))
+		b.ReportAllocs()
+		buf := make([]byte, 0, 1<<17)
+		for b.Loop() {
+			var err error
+			if buf, err = uci.AppendMessageIndent(buf[:0], s.msg, "", "  "); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

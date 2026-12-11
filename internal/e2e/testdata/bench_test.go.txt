@@ -72,3 +72,18 @@ func BenchmarkEncode(b *testing.B) {
 		benchFastEncode(b, s)
 	}
 }
+
+func BenchmarkEncodeIndent(b *testing.B) {
+	for _, s := range samples(b) {
+		b.Run("std/"+s.name, func(b *testing.B) {
+			b.SetBytes(int64(len(s.data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := xml.MarshalIndent(s.msg, "", "  "); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		benchFastEncodeIndent(b, s)
+	}
+}

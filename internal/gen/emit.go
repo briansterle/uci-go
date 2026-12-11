@@ -276,7 +276,7 @@ func (g *generator) assignNames() {
 		ids = append(ids, "Double", "Float")
 	}
 	if !g.cfg.NoCodec {
-		ids = append(ids, "EncodeMessage", "AppendMessage")
+		ids = append(ids, "EncodeMessage", "AppendMessage", "EncodeMessageIndent", "AppendMessageIndent")
 	}
 	for _, id := range ids {
 		g.claim(id, "the runtime")

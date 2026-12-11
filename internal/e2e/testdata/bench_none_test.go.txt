@@ -4,3 +4,4 @@ import "testing"
 
 func benchFastDecode(*testing.B, sampleFile) {}
 func benchFastEncode(*testing.B, sampleFile) {}
+func benchFastEncodeIndent(*testing.B, sampleFile) {}
