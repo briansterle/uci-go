@@ -124,6 +124,7 @@ func runGen(args []string) error {
 	validate := fs.String("validate", "full", "Validate methods: full or none")
 	maxConsts := fs.Int("max-enum-consts", -1, "omit the constants of enums with more values than this; -1 keeps all")
 	floatFmt := fs.String("float-format", "default", "float encoding: default (Go's %g) or plain (no exponents, INF for infinities)")
+	codec := fs.Bool("codec", true, "generate the XML codec (codec.go); false falls back to encoding/xml")
 	index := fs.Bool("index", false, "write TYPES.txt, a one-line-per-field index of the package")
 	preset := fs.String("preset", "", "llm: -docs=none -max-enum-consts=40 -index, unless set explicitly")
 	var exclude listFlag
@@ -210,6 +211,7 @@ func runGen(args []string) error {
 		MaxEnumConsts: *maxConsts,
 		FloatPlain:    *floatFmt == "plain",
 		Index:         *index,
+		NoCodec:       !*codec,
 		Command:       "ucigen " + strings.Join(genArgsForHeader(args), " "),
 	})
 	if err != nil {
@@ -233,7 +235,7 @@ func runGen(args []string) error {
 
 // generatedFiles are the files gen may write. Ones a run does not write are
 // removed, so switching flags does not leave stale declarations behind.
-var generatedFiles = []string{"messages.go", "types.go", "simple.go", "codelists.go", "validate.go", "poly.go", "runtime.go", "TYPES.txt"}
+var generatedFiles = []string{"messages.go", "types.go", "simple.go", "codelists.go", "validate.go", "codec.go", "poly.go", "runtime.go", "TYPES.txt"}
 
 func removeStale(dir string, files map[string][]byte) error {
 	for _, name := range generatedFiles {

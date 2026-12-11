@@ -138,6 +138,9 @@ func main() {
 		if err == nil {
 			err = validate(m)
 		}
+		if err == nil {
+			err = sameAsStd(data, m)
+		}
 		var out []byte
 		if err == nil {
 			out, err = xml.MarshalIndent(m, "", "  ")
@@ -171,6 +174,57 @@ const validateOff = `package main
 import "rt/uci"
 
 func validate(uci.Message) error { return nil }
+`
+
+// sameAsCodec checks the generated codec against encoding/xml: decoding must
+// produce the same value and encoding the same bytes.
+const sameAsCodec = `package main
+
+import (
+	"bytes"
+	"encoding/xml"
+	"fmt"
+	"reflect"
+
+	"rt/uci"
+)
+
+func sameAsStd(data []byte, m uci.Message) error {
+	std := uci.NewMessage(m.MessageName())
+	if err := xml.Unmarshal(data, std); err != nil {
+		return fmt.Errorf("encoding/xml: %w", err)
+	}
+	if !reflect.DeepEqual(m, std) {
+		return fmt.Errorf("DecodeMessage and xml.Unmarshal disagree")
+	}
+	fast, err := uci.EncodeMessage(m)
+	if err != nil {
+		return err
+	}
+	slow, err := xml.Marshal(m)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(fast, slow) {
+		i := 0
+		for i < len(fast) && i < len(slow) && fast[i] == slow[i] {
+			i++
+		}
+		return fmt.Errorf("EncodeMessage and xml.Marshal differ at byte %d: %q vs %q", i, tailAt(fast, i), tailAt(slow, i))
+	}
+	return nil
+}
+
+func tailAt(b []byte, i int) []byte {
+	return b[max(0, i-40):min(len(b), i+40)]
+}
+`
+
+const sameAsNoCodec = `package main
+
+import "rt/uci"
+
+func sameAsStd([]byte, uci.Message) error { return nil }
 `
 
 type e2e struct {
@@ -213,6 +267,11 @@ func newE2EWith(t *testing.T, s *xsd.Schema, msgs []string, cfg gen.Config, excl
 		vsrc = validateOff
 	}
 	must(t, os.WriteFile(filepath.Join(dir, "roundtrip", "validate.go"), []byte(vsrc), 0o644))
+	csrc := sameAsCodec
+	if cfg.NoCodec {
+		csrc = sameAsNoCodec
+	}
+	must(t, os.WriteFile(filepath.Join(dir, "roundtrip", "codec.go"), []byte(csrc), 0o644))
 	for name, src := range files {
 		must(t, os.WriteFile(filepath.Join(dir, "uci", name), src, 0o644))
 	}
@@ -408,9 +467,11 @@ func TestRoundTripSelectedMessages(t *testing.T) {
 	e.compare(in, out)
 
 	// Behavioral tests against the generated API.
-	src, err := os.ReadFile("testdata/api_test.go.txt")
-	must(t, err)
-	must(t, os.WriteFile(filepath.Join(e.dir, "uci", "api_test.go"), src, 0o644))
+	for _, f := range []string{"api_test.go", "codec_test.go"} {
+		src, err := os.ReadFile(filepath.Join("testdata", f+".txt"))
+		must(t, err)
+		must(t, os.WriteFile(filepath.Join(e.dir, "uci", f), src, 0o644))
+	}
 	handbuilt := filepath.Join(e.dir, "handbuilt")
 	must(t, os.MkdirAll(handbuilt, 0o755))
 	cmd := exec.Command("go", "test", "./uci/")
@@ -446,16 +507,51 @@ func TestCompactPruned(t *testing.T) {
 	e.run("go", "test", "./uci/")
 }
 
-// TestCompactDocs checks that compact docs and validation still compile and
-// round-trip.
+// TestCompactDocs checks that compact docs, validation and the encoding/xml
+// fallback without codec.go still compile and round-trip.
 func TestCompactDocs(t *testing.T) {
 	s := loadSchema(t)
-	cfg := gen.Config{Package: "uci", Docs: gen.DocsCompact, MaxEnumConsts: 40, Index: true}
+	cfg := gen.Config{Package: "uci", Docs: gen.DocsCompact, MaxEnumConsts: 40, Index: true, NoCodec: true}
 	e := newE2EWith(t, s, []string{"Entity", "OpZone"}, cfg, nil)
 	e.run("go", "vet", "./...")
 	in := e.samples(2)
 	out := e.roundTrip(in)
 	e.compare(in, out)
+}
+
+// TestBenchmarks runs serialization benchmarks in a generated package when
+// UCIGEN_BENCH names an output file. UCIGEN_BENCH_COUNT sets -count.
+//
+//	UCIGEN_BENCH=$PWD/bench.txt go test ./internal/e2e -run Benchmarks -v
+func TestBenchmarks(t *testing.T) {
+	outFile := os.Getenv("UCIGEN_BENCH")
+	if outFile == "" {
+		t.Skip("set UCIGEN_BENCH to an output file to run")
+	}
+	count := os.Getenv("UCIGEN_BENCH_COUNT")
+	if count == "" {
+		count = "1"
+	}
+	s := loadSchema(t)
+	e := newE2E(t, s, []string{"Entity", "PositionReport", "OpZone"})
+	in := e.samples(2)
+	for _, f := range []string{"bench_test.go.txt", "bench_fast_test.go.txt"} {
+		src, err := os.ReadFile(filepath.Join("testdata", f))
+		if os.IsNotExist(err) {
+			src, err = os.ReadFile("testdata/bench_none_test.go.txt")
+		}
+		must(t, err)
+		must(t, os.WriteFile(filepath.Join(e.dir, "uci", strings.TrimSuffix(f, ".txt")), src, 0o644))
+	}
+	cmd := exec.Command("go", "test", "-run=^$", "-bench=.", "-benchmem", "-count="+count, "./uci/")
+	cmd.Dir = e.dir
+	cmd.Env = append(os.Environ(), "SAMPLES="+in)
+	out, err := cmd.CombinedOutput()
+	must(t, os.WriteFile(outFile, out, 0o644))
+	if err != nil {
+		t.Fatalf("benchmarks failed: %v\n%s", err, tail(string(out), 40))
+	}
+	t.Log("\n" + string(out))
 }
 
 // TestLegacySchema covers constructs outside the USSDS that are still valid XSD: element

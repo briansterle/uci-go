@@ -1,0 +1,1120 @@
+// The generated codec reads and writes the same XML as encoding/xml does for
+// these types, without reflection. Encoding appends to one byte slice.
+// Decoding scans one string copy of the input, and decoded strings share its
+// memory.
+
+// xmlCodec is implemented by every generated complex type.
+type xmlCodec interface {
+	encodeXML(e *encoder)
+	decodeField(d *decoder, name string) bool
+}
+
+// EncodeMessage returns the XML encoding of m. The output is byte-for-byte
+// what xml.Marshal(m) returns.
+func EncodeMessage(m Message) ([]byte, error) {
+	return AppendMessage(make([]byte, 0, 4096), m)
+}
+
+// AppendMessage appends the XML encoding of m to b.
+func AppendMessage(b []byte, m Message) ([]byte, error) {
+	e := encoder{b: b}
+	m.encodeRoot(&e)
+	if e.err != nil {
+		return b, e.err
+	}
+	return e.b, nil
+}
+
+// DecodeMessage decodes one XML message of any generated type. It does not
+// validate the result; call Validate for that.
+//
+// The result equals what xml.Unmarshal produces. Unlike encoding/xml, the
+// decoder does not reject control characters in text.
+func DecodeMessage(data []byte) (Message, error) {
+	d := decoder{s: string(data)}
+	if !d.child() {
+		if d.err != nil {
+			return nil, d.err
+		}
+		return nil, errors.New("no message element found")
+	}
+	local, space := d.local, d.rootSpace
+	if space != Namespace {
+		return nil, fmt.Errorf("element %s is not in namespace %s", local, Namespace)
+	}
+	m := NewMessage(local)
+	if m == nil {
+		return nil, fmt.Errorf("message %s was not generated", local)
+	}
+	m.decodeRoot(&d, space)
+	if d.err != nil {
+		return nil, fmt.Errorf("decoding %s: %w", local, d.err)
+	}
+	return m, nil
+}
+
+// --- encoding ---------------------------------------------------------------
+
+type encoder struct {
+	b   []byte
+	err error
+}
+
+func (e *encoder) fail(err error) {
+	if e.err == nil {
+		e.err = err
+	}
+}
+
+func (e *encoder) open(name string) {
+	e.b = append(e.b, '<')
+	e.b = append(e.b, name...)
+	e.b = append(e.b, '>')
+}
+
+func (e *encoder) close(name string) {
+	e.b = append(e.b, '<', '/')
+	e.b = append(e.b, name...)
+	e.b = append(e.b, '>')
+}
+
+func (e *encoder) openRoot(name string) {
+	e.b = append(e.b, '<')
+	e.b = append(e.b, name...)
+	e.b = append(e.b, ` xmlns="`...)
+	e.escape(Namespace)
+	e.b = append(e.b, '"', '>')
+}
+
+// plain marks the ASCII bytes that text escaping leaves alone.
+var plain = func() (t [utf8.RuneSelf]bool) {
+	for c := 0x20; c < utf8.RuneSelf; c++ {
+		t[c] = true
+	}
+	for _, c := range `"'&<>` {
+		t[c] = false
+	}
+	return
+}()
+
+// escape appends s escaped exactly as encoding/xml escapes text.
+func (e *encoder) escape(s string) {
+	last := 0
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf && plain[c] {
+			i++
+			continue
+		}
+		var esc string
+		width := 1
+		switch c {
+		case '"':
+			esc = "&#34;"
+		case '\'':
+			esc = "&#39;"
+		case '&':
+			esc = "&amp;"
+		case '<':
+			esc = "&lt;"
+		case '>':
+			esc = "&gt;"
+		case '\t':
+			esc = "&#x9;"
+		case '\n':
+			esc = "&#xA;"
+		case '\r':
+			esc = "&#xD;"
+		default:
+			if c < utf8.RuneSelf {
+				esc = "�"
+				break
+			}
+			r, w := utf8.DecodeRuneInString(s[i:])
+			width = w
+			if isCharRune(r) && !(r == utf8.RuneError && w == 1) {
+				i += w
+				continue
+			}
+			esc = "�"
+		}
+		e.b = append(e.b, s[last:i]...)
+		e.b = append(e.b, esc...)
+		i += width
+		last = i
+	}
+	e.b = append(e.b, s[last:]...)
+}
+
+func isCharRune(r rune) bool {
+	return r == 0x09 || r == 0x0A || r == 0x0D ||
+		r >= 0x20 && r <= 0xD7FF ||
+		r >= 0xE000 && r <= 0xFFFD ||
+		r >= 0x10000 && r <= 0x10FFFF
+}
+
+// --- decoding ---------------------------------------------------------------
+
+type decoder struct {
+	s   string
+	pos int
+	err error
+
+	// The element child last started.
+	local     string // local name
+	empty     bool   // self-closing
+	start     int    // offset of its '<'
+	xsiType   string // its xsi:type value
+	rootSpace string // namespace of the root element
+
+	open  []string    // qualified names of open elements
+	ns    []nsBinding // namespace declarations in scope
+	marks []int       // len(ns) when each open element started
+}
+
+type nsBinding struct{ prefix, uri string }
+
+func (d *decoder) fail(err error) {
+	if d.err == nil {
+		d.err = err
+	}
+}
+
+func (d *decoder) check(err error) {
+	if err != nil {
+		d.fail(err)
+	}
+}
+
+func (d *decoder) syntax(msg string) {
+	d.fail(fmt.Errorf("XML syntax error at offset %d: %s", d.pos, msg))
+}
+
+// decodeChildren decodes the content of the element just started into c.
+func decodeChildren(d *decoder, c xmlCodec) {
+	if d.empty {
+		d.empty = false
+		return
+	}
+	for d.child() {
+		if !c.decodeField(d, d.local) {
+			d.skip()
+		}
+	}
+}
+
+// child advances to the next child of the current element. It returns true
+// after reading a child's start tag, and false after reading the current
+// element's end tag or on error. Character data between children is ignored.
+func (d *decoder) child() bool {
+	for d.err == nil {
+		i := strings.IndexByte(d.s[d.pos:], '<')
+		if i < 0 {
+			d.pos = len(d.s)
+			if len(d.open) > 0 {
+				d.syntax("unexpected EOF")
+			}
+			return false
+		}
+		d.pos += i
+		switch d.markup(nil) {
+		case tokStart:
+			return true
+		case tokEnd:
+			return false
+		}
+	}
+	return false
+}
+
+// skip consumes the rest of the element just started.
+func (d *decoder) skip() {
+	if d.empty {
+		d.empty = false
+		return
+	}
+	for d.child() {
+		d.skip()
+	}
+}
+
+// text returns the character data directly inside the element just started
+// and consumes the element. Nested elements are skipped.
+func (d *decoder) text() string {
+	if d.empty {
+		d.empty = false
+		return ""
+	}
+	rest := d.s[d.pos:]
+	i := strings.IndexByte(rest, '<')
+	if i >= 0 && i+1 < len(rest) && rest[i+1] == '/' {
+		seg := rest[:i]
+		if strings.IndexByte(seg, '&') < 0 && strings.IndexByte(seg, '\r') < 0 {
+			if !utf8.ValidString(seg) {
+				d.syntax("invalid UTF-8")
+				return ""
+			}
+			d.pos += i
+			d.markup(nil)
+			return seg
+		}
+	}
+	var buf []byte
+	for d.err == nil {
+		i := strings.IndexByte(d.s[d.pos:], '<')
+		if i < 0 {
+			d.syntax("unexpected EOF")
+			break
+		}
+		buf = d.appendText(buf, d.s[d.pos:d.pos+i])
+		d.pos += i
+		switch d.markup(&buf) {
+		case tokStart:
+			d.skip()
+		case tokEnd:
+			return string(buf)
+		}
+	}
+	return ""
+}
+
+const (
+	tokNone = iota
+	tokStart
+	tokEnd
+)
+
+// markup reads the markup at d.pos, which is '<'. CDATA content is appended
+// to text when text is not nil.
+func (d *decoder) markup(text *[]byte) int {
+	rest := d.s[d.pos:]
+	if len(rest) > 1 {
+		switch rest[1] {
+		case '/':
+			return d.endTag()
+		case '!', '?':
+		default:
+			d.startTag()
+			if d.err == nil {
+				return tokStart
+			}
+			return tokNone
+		}
+	}
+	switch {
+	case strings.HasPrefix(rest, "<!--"):
+		d.skipPast("-->")
+	case strings.HasPrefix(rest, "<![CDATA["):
+		d.pos += len("<![CDATA[")
+		j := strings.Index(d.s[d.pos:], "]]>")
+		if j < 0 {
+			d.syntax("unexpected EOF in CDATA section")
+			return tokNone
+		}
+		if text != nil {
+			*text = appendCR(*text, d.s[d.pos:d.pos+j])
+		}
+		d.pos += j + 3
+	case strings.HasPrefix(rest, "<?"):
+		d.skipPast("?>")
+	case strings.HasPrefix(rest, "<!"):
+		d.skipDirective()
+	default:
+		d.startTag()
+		if d.err == nil {
+			return tokStart
+		}
+	}
+	return tokNone
+}
+
+func (d *decoder) skipPast(end string) {
+	j := strings.Index(d.s[d.pos:], end)
+	if j < 0 {
+		d.syntax("unexpected EOF")
+		return
+	}
+	d.pos += j + len(end)
+}
+
+// skipDirective skips <!DOCTYPE ...> and similar, including an internal subset.
+func (d *decoder) skipDirective() {
+	depth := 0
+	var quote byte
+	for i := d.pos + 2; i < len(d.s); i++ {
+		c := d.s[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '<':
+			depth++
+		case c == '>':
+			if depth == 0 {
+				d.pos = i + 1
+				return
+			}
+			depth--
+		}
+	}
+	d.syntax("unexpected EOF in directive")
+}
+
+func isSpace(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+// nameEnd marks the bytes that end an XML name.
+var nameEnd = [256]bool{' ': true, '\t': true, '\n': true, '\r': true, '/': true, '>': true, '=': true}
+
+// name reads an XML name starting at d.pos.
+func (d *decoder) name() string {
+	i := d.pos
+	for i < len(d.s) && !nameEnd[d.s[i]] {
+		i++
+	}
+	n := d.s[d.pos:i]
+	if n == "" {
+		d.syntax("expected element or attribute name")
+	}
+	d.pos = i
+	return n
+}
+
+func (d *decoder) skipSpace() {
+	for d.pos < len(d.s) && isSpace(d.s[d.pos]) {
+		d.pos++
+	}
+}
+
+func (d *decoder) startTag() {
+	d.start = d.pos
+	d.pos++
+	qname := d.name()
+	if d.err != nil {
+		return
+	}
+	// Most tags have no attributes and no prefix.
+	if d.pos < len(d.s) && d.s[d.pos] == '>' && len(d.open) > 0 && strings.IndexByte(qname, ':') < 0 {
+		d.pos++
+		d.xsiType, d.local, d.empty = "", qname, false
+		d.open = append(d.open, qname)
+		d.marks = append(d.marks, len(d.ns))
+		return
+	}
+	mark := len(d.ns)
+	d.xsiType = ""
+	var typePrefix, typeValue string
+	for {
+		d.skipSpace()
+		if d.pos >= len(d.s) {
+			d.syntax("unexpected EOF")
+			return
+		}
+		c := d.s[d.pos]
+		if c == '>' || c == '/' {
+			break
+		}
+		attr := d.name()
+		d.skipSpace()
+		if d.err != nil || d.pos >= len(d.s) || d.s[d.pos] != '=' {
+			d.syntax("attribute " + attr + " has no value")
+			return
+		}
+		d.pos++
+		d.skipSpace()
+		if d.pos >= len(d.s) || (d.s[d.pos] != '"' && d.s[d.pos] != '\'') {
+			d.syntax("unquoted attribute value")
+			return
+		}
+		q := d.s[d.pos]
+		j := strings.IndexByte(d.s[d.pos+1:], q)
+		if j < 0 {
+			d.syntax("unexpected EOF in attribute value")
+			return
+		}
+		val := d.s[d.pos+1 : d.pos+1+j]
+		d.pos += j + 2
+		if strings.IndexByte(val, '&') >= 0 || strings.IndexByte(val, '\r') >= 0 {
+			val = string(d.appendText(nil, val))
+		}
+		switch prefix, local, ok := strings.Cut(attr, ":"); {
+		case !ok && attr == "xmlns":
+			d.ns = append(d.ns, nsBinding{"", val})
+		case ok && prefix == "xmlns":
+			d.ns = append(d.ns, nsBinding{local, val})
+		case ok && local == "type":
+			typePrefix, typeValue = prefix, val
+		}
+	}
+	if typePrefix != "" {
+		if uri, ok := d.lookup(typePrefix); ok && uri == xsiNamespace || !ok && typePrefix == "xsi" {
+			d.xsiType = typeValue
+		}
+	}
+	prefix, local, ok := "", qname, false
+	if i := strings.IndexByte(qname, ':'); i >= 0 {
+		prefix, local, ok = qname[:i], qname[i+1:], true
+	}
+	if len(d.open) == 0 {
+		uri, found := d.lookup(prefix)
+		if !found && ok {
+			uri = prefix // encoding/xml keeps an unbound prefix as the namespace
+		}
+		d.rootSpace = uri
+	}
+	d.local = local
+	if d.s[d.pos] == '/' {
+		if d.pos+1 >= len(d.s) || d.s[d.pos+1] != '>' {
+			d.syntax("expected /> in element")
+			return
+		}
+		d.pos += 2
+		d.empty = true
+		d.ns = d.ns[:mark]
+		return
+	}
+	d.pos++
+	d.empty = false
+	d.open = append(d.open, qname)
+	d.marks = append(d.marks, mark)
+}
+
+func (d *decoder) endTag() int {
+	d.pos += 2
+	if n := len(d.open); n > 0 {
+		top := d.open[n-1]
+		if end := d.pos + len(top); end < len(d.s) && d.s[end] == '>' && d.s[d.pos:end] == top {
+			d.pos = end + 1
+			d.open = d.open[:n-1]
+			d.ns = d.ns[:d.marks[n-1]]
+			d.marks = d.marks[:n-1]
+			return tokEnd
+		}
+	}
+	qname := d.name()
+	d.skipSpace()
+	if d.err != nil {
+		return tokNone
+	}
+	if d.pos >= len(d.s) || d.s[d.pos] != '>' {
+		d.syntax("invalid characters between </" + qname + " and >")
+		return tokNone
+	}
+	d.pos++
+	n := len(d.open)
+	if n == 0 {
+		d.syntax("unexpected end element </" + qname + ">")
+		return tokNone
+	}
+	if d.open[n-1] != qname {
+		d.syntax("element <" + d.open[n-1] + "> closed by </" + qname + ">")
+		return tokNone
+	}
+	d.open = d.open[:n-1]
+	d.ns = d.ns[:d.marks[n-1]]
+	d.marks = d.marks[:n-1]
+	return tokEnd
+}
+
+// lookup resolves a namespace prefix; "" is the default namespace.
+func (d *decoder) lookup(prefix string) (string, bool) {
+	for i := len(d.ns) - 1; i >= 0; i-- {
+		if d.ns[i].prefix == prefix {
+			return d.ns[i].uri, true
+		}
+	}
+	return "", false
+}
+
+// appendText appends raw character data with entities replaced and line
+// endings normalized, as encoding/xml does.
+func (d *decoder) appendText(b []byte, raw string) []byte {
+	for {
+		i := strings.IndexByte(raw, '&')
+		if i < 0 {
+			return appendCR(b, raw)
+		}
+		b = appendCR(b, raw[:i])
+		raw = raw[i+1:]
+		j := strings.IndexByte(raw, ';')
+		if j < 0 {
+			d.syntax("unterminated entity reference")
+			return b
+		}
+		ent := raw[:j]
+		raw = raw[j+1:]
+		switch ent {
+		case "lt":
+			b = append(b, '<')
+		case "gt":
+			b = append(b, '>')
+		case "amp":
+			b = append(b, '&')
+		case "apos":
+			b = append(b, '\'')
+		case "quot":
+			b = append(b, '"')
+		default:
+			var n uint64
+			var err error
+			switch {
+			case strings.HasPrefix(ent, "#x"):
+				n, err = strconv.ParseUint(ent[2:], 16, 32)
+			case strings.HasPrefix(ent, "#"):
+				n, err = strconv.ParseUint(ent[1:], 10, 32)
+			default:
+				err = errors.New("unknown")
+			}
+			if err != nil || !isCharRune(rune(n)) {
+				d.syntax("invalid character entity &" + ent + ";")
+				return b
+			}
+			b = utf8.AppendRune(b, rune(n))
+		}
+	}
+}
+
+// appendCR appends s with \r\n and lone \r replaced by \n.
+func appendCR(b []byte, s string) []byte {
+	for {
+		i := strings.IndexByte(s, '\r')
+		if i < 0 {
+			return append(b, s...)
+		}
+		b = append(b, s[:i]...)
+		b = append(b, '\n')
+		s = s[i+1:]
+		if s != "" && s[0] == '\n' {
+			s = s[1:]
+		}
+	}
+}
+
+func parseInt(t string) (int64, error) {
+	if t == "" {
+		return 0, nil
+	}
+	return strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+}
+
+func parseUint(t string) (uint64, error) {
+	if t == "" {
+		return 0, nil
+	}
+	return strconv.ParseUint(strings.TrimSpace(t), 10, 64)
+}
+
+func parseFloat(t string, bits int) (float64, error) {
+	if t == "" {
+		return 0, nil
+	}
+	return strconv.ParseFloat(strings.TrimSpace(t), bits)
+}
+
+func parseBool(t string) (bool, error) {
+	if t == "" {
+		return false, nil
+	}
+	return strconv.ParseBool(strings.TrimSpace(t))
+}
+
+func rangeErr(fn, t string) error {
+	return &strconv.NumError{Func: fn, Num: strings.TrimSpace(t), Err: strconv.ErrRange}
+}
+{{if .Raw}}
+func encRaw(e *encoder, open, close string, r *RawXML) {
+	name := open[1 : len(open)-1]
+	var buf bytes.Buffer
+	enc := xml.NewEncoder(&buf)
+	if err := enc.EncodeElement(r, xml.StartElement{Name: xml.Name{Local: name}}); err != nil {
+		e.fail(err)
+		return
+	}
+	e.b = append(e.b, buf.Bytes()...)
+}
+
+func encRawOpt(e *encoder, open, close string, r *RawXML) {
+	if r != nil {
+		encRaw(e, open, close, r)
+	}
+}
+
+func encRaws(e *encoder, open, close string, rs []RawXML) {
+	for i := range rs {
+		encRaw(e, open, close, &rs[i])
+	}
+}
+
+// decRaw hands the element to encoding/xml, wrapped in an element that
+// declares the namespaces in scope, so names resolve as they would in place.
+func decRaw(d *decoder, r *RawXML) {
+	scope := d.ns
+	if !d.empty {
+		scope = d.ns[:d.marks[len(d.marks)-1]]
+	}
+	var w strings.Builder
+	w.WriteString("<_")
+	seen := map[string]bool{}
+	for i := len(scope) - 1; i >= 0; i-- {
+		b := scope[i]
+		if seen[b.prefix] {
+			continue
+		}
+		seen[b.prefix] = true
+		w.WriteString(" xmlns")
+		if b.prefix != "" {
+			w.WriteString(":" + b.prefix)
+		}
+		w.WriteString(`="`)
+		xml.EscapeText(&w, []byte(b.uri))
+		w.WriteString(`"`)
+	}
+	w.WriteString(">")
+	start := d.start
+	d.skip()
+	if d.err != nil {
+		return
+	}
+	w.WriteString(d.s[start:d.pos])
+	w.WriteString("</_>")
+
+	xd := xml.NewDecoder(strings.NewReader(w.String()))
+	for depth := 0; ; {
+		tok, err := xd.Token()
+		if err != nil {
+			d.fail(err)
+			return
+		}
+		if se, ok := tok.(xml.StartElement); ok {
+			if depth == 1 {
+				d.check(r.UnmarshalXML(xd, se))
+				return
+			}
+			depth++
+		}
+	}
+}
+
+func decRawOpt(d *decoder, p **RawXML) {
+	if *p == nil {
+		*p = new(RawXML)
+	}
+	decRaw(d, *p)
+}
+
+func decRaws(d *decoder, p *[]RawXML) {
+	*p = append(*p, RawXML{})
+	decRaw(d, &(*p)[len(*p)-1])
+}
+{{end}}
+func encStr[T ~string](e *encoder, open, close string, v T) {
+	e.b = append(e.b, open...)
+	e.escape(string(v))
+	e.b = append(e.b, close...)
+}
+
+func encStrOpt[T ~string](e *encoder, open, close string, v *T) {
+	if v != nil {
+		encStr(e, open, close, *v)
+	}
+}
+
+func encStrs[S ~[]T, T ~string](e *encoder, open, close string, vs S) {
+	for _, v := range vs {
+		encStr(e, open, close, v)
+	}
+}
+
+func decStr[T ~string](d *decoder, p *T) {
+	t := d.text()
+	*p = T(t)
+}
+
+func decStrOpt[T ~string](d *decoder, p **T) {
+	if *p == nil {
+		*p = new(T)
+	}
+	decStr(d, *p)
+}
+
+func decStrs[S ~[]T, T ~string](d *decoder, p *S) {
+	var v T
+	decStr(d, &v)
+	*p = append(*p, v)
+}
+
+func encInt[T ~int8 | ~int16 | ~int32 | ~int64](e *encoder, open, close string, v T) {
+	e.b = append(e.b, open...)
+	e.b = strconv.AppendInt(e.b, int64(v), 10)
+	e.b = append(e.b, close...)
+}
+
+func encIntOpt[T ~int8 | ~int16 | ~int32 | ~int64](e *encoder, open, close string, v *T) {
+	if v != nil {
+		encInt(e, open, close, *v)
+	}
+}
+
+func encInts[S ~[]T, T ~int8 | ~int16 | ~int32 | ~int64](e *encoder, open, close string, vs S) {
+	for _, v := range vs {
+		encInt(e, open, close, v)
+	}
+}
+
+func decInt[T ~int8 | ~int16 | ~int32 | ~int64](d *decoder, p *T) {
+	t := d.text()
+	v, err := parseInt(t)
+	if err == nil && int64(T(v)) != v {
+		err = rangeErr("ParseInt", t)
+	}
+	d.check(err)
+	*p = T(v)
+}
+
+func decIntOpt[T ~int8 | ~int16 | ~int32 | ~int64](d *decoder, p **T) {
+	if *p == nil {
+		*p = new(T)
+	}
+	decInt(d, *p)
+}
+
+func decInts[S ~[]T, T ~int8 | ~int16 | ~int32 | ~int64](d *decoder, p *S) {
+	var v T
+	decInt(d, &v)
+	*p = append(*p, v)
+}
+
+func encUint[T ~uint8 | ~uint16 | ~uint32 | ~uint64](e *encoder, open, close string, v T) {
+	e.b = append(e.b, open...)
+	e.b = strconv.AppendUint(e.b, uint64(v), 10)
+	e.b = append(e.b, close...)
+}
+
+func encUintOpt[T ~uint8 | ~uint16 | ~uint32 | ~uint64](e *encoder, open, close string, v *T) {
+	if v != nil {
+		encUint(e, open, close, *v)
+	}
+}
+
+func encUints[S ~[]T, T ~uint8 | ~uint16 | ~uint32 | ~uint64](e *encoder, open, close string, vs S) {
+	for _, v := range vs {
+		encUint(e, open, close, v)
+	}
+}
+
+func decUint[T ~uint8 | ~uint16 | ~uint32 | ~uint64](d *decoder, p *T) {
+	t := d.text()
+	v, err := parseUint(t)
+	if err == nil && uint64(T(v)) != v {
+		err = rangeErr("ParseUint", t)
+	}
+	d.check(err)
+	*p = T(v)
+}
+
+func decUintOpt[T ~uint8 | ~uint16 | ~uint32 | ~uint64](d *decoder, p **T) {
+	if *p == nil {
+		*p = new(T)
+	}
+	decUint(d, *p)
+}
+
+func decUints[S ~[]T, T ~uint8 | ~uint16 | ~uint32 | ~uint64](d *decoder, p *S) {
+	var v T
+	decUint(d, &v)
+	*p = append(*p, v)
+}
+
+func encFloat64[T ~float64](e *encoder, open, close string, v T) {
+	e.b = append(e.b, open...)
+	e.b = strconv.AppendFloat(e.b, float64(v), 'g', -1, 64)
+	e.b = append(e.b, close...)
+}
+
+func encFloat64Opt[T ~float64](e *encoder, open, close string, v *T) {
+	if v != nil {
+		encFloat64(e, open, close, *v)
+	}
+}
+
+func encFloat64s[S ~[]T, T ~float64](e *encoder, open, close string, vs S) {
+	for _, v := range vs {
+		encFloat64(e, open, close, v)
+	}
+}
+
+func decFloat64[T ~float64](d *decoder, p *T) {
+	t := d.text()
+	v, err := parseFloat(t, 64)
+	d.check(err)
+	*p = T(v)
+}
+
+func decFloat64Opt[T ~float64](d *decoder, p **T) {
+	if *p == nil {
+		*p = new(T)
+	}
+	decFloat64(d, *p)
+}
+
+func decFloat64s[S ~[]T, T ~float64](d *decoder, p *S) {
+	var v T
+	decFloat64(d, &v)
+	*p = append(*p, v)
+}
+
+func encFloat32[T ~float32](e *encoder, open, close string, v T) {
+	e.b = append(e.b, open...)
+	e.b = strconv.AppendFloat(e.b, float64(v), 'g', -1, 32)
+	e.b = append(e.b, close...)
+}
+
+func encFloat32Opt[T ~float32](e *encoder, open, close string, v *T) {
+	if v != nil {
+		encFloat32(e, open, close, *v)
+	}
+}
+
+func encFloat32s[S ~[]T, T ~float32](e *encoder, open, close string, vs S) {
+	for _, v := range vs {
+		encFloat32(e, open, close, v)
+	}
+}
+
+func decFloat32[T ~float32](d *decoder, p *T) {
+	t := d.text()
+	v, err := parseFloat(t, 32)
+	d.check(err)
+	*p = T(v)
+}
+
+func decFloat32Opt[T ~float32](d *decoder, p **T) {
+	if *p == nil {
+		*p = new(T)
+	}
+	decFloat32(d, *p)
+}
+
+func decFloat32s[S ~[]T, T ~float32](d *decoder, p *S) {
+	var v T
+	decFloat32(d, &v)
+	*p = append(*p, v)
+}
+
+func encBool[T ~bool](e *encoder, open, close string, v T) {
+	e.b = append(e.b, open...)
+	e.b = strconv.AppendBool(e.b, bool(v))
+	e.b = append(e.b, close...)
+}
+
+func encBoolOpt[T ~bool](e *encoder, open, close string, v *T) {
+	if v != nil {
+		encBool(e, open, close, *v)
+	}
+}
+
+func encBools[S ~[]T, T ~bool](e *encoder, open, close string, vs S) {
+	for _, v := range vs {
+		encBool(e, open, close, v)
+	}
+}
+
+func decBool[T ~bool](d *decoder, p *T) {
+	t := d.text()
+	v, err := parseBool(t)
+	d.check(err)
+	*p = T(v)
+}
+
+func decBoolOpt[T ~bool](d *decoder, p **T) {
+	if *p == nil {
+		*p = new(T)
+	}
+	decBool(d, *p)
+}
+
+func decBools[S ~[]T, T ~bool](d *decoder, p *S) {
+	var v T
+	decBool(d, &v)
+	*p = append(*p, v)
+}
+
+func encText[T encoding.TextMarshaler](e *encoder, open, close string, v T) {
+	text, err := v.MarshalText()
+	if err != nil {
+		e.fail(err)
+		return
+	}
+	e.b = append(e.b, open...)
+	e.escape(string(text))
+	e.b = append(e.b, close...)
+}
+
+func encTextOpt[T encoding.TextMarshaler](e *encoder, open, close string, v *T) {
+	if v != nil {
+		encText(e, open, close, *v)
+	}
+}
+
+func encTexts[S ~[]T, T encoding.TextMarshaler](e *encoder, open, close string, vs S) {
+	for _, v := range vs {
+		encText(e, open, close, v)
+	}
+}
+
+func decText[T any, P interface {
+	*T
+	encoding.TextUnmarshaler
+}](d *decoder, p *T) {
+	t := d.text()
+	var b []byte
+	if t != "" {
+		b = []byte(t)
+	}
+	d.check(P(p).UnmarshalText(b))
+}
+
+func decTextOpt[T any, P interface {
+	*T
+	encoding.TextUnmarshaler
+}](d *decoder, p **T) {
+	if *p == nil {
+		*p = new(T)
+	}
+	decText[T, P](d, *p)
+}
+
+func decTexts[S ~[]T, T any, P interface {
+	*T
+	encoding.TextUnmarshaler
+}](d *decoder, p *S) {
+	var v T
+	decText[T, P](d, &v)
+	*p = append(*p, v)
+}
+
+func encElem[T any, P interface {
+	*T
+	xmlCodec
+}](e *encoder, open, close string, v P) {
+	e.b = append(e.b, open...)
+	v.encodeXML(e)
+	e.b = append(e.b, close...)
+}
+
+func encElemOpt[T any, P interface {
+	*T
+	xmlCodec
+}](e *encoder, open, close string, v P) {
+	if v != nil {
+		encElem[T, P](e, open, close, v)
+	}
+}
+
+func encElems[T any, P interface {
+	*T
+	xmlCodec
+}](e *encoder, open, close string, vs []T) {
+	for i := range vs {
+		encElem[T, P](e, open, close, &vs[i])
+	}
+}
+
+func decElem[T any, P interface {
+	*T
+	xmlCodec
+}](d *decoder, p P) {
+	decodeChildren(d, p)
+}
+
+func decElemOpt[T any, P interface {
+	*T
+	xmlCodec
+}](d *decoder, p **T) {
+	if *p == nil {
+		*p = new(T)
+	}
+	decodeChildren(d, P(*p))
+}
+
+func decElems[T any, P interface {
+	*T
+	xmlCodec
+}](d *decoder, p *[]T) {
+	*p = append(*p, *new(T))
+	decodeChildren(d, P(&(*p)[len(*p)-1]))
+}
+
+func encPoly[T polyValue](e *encoder, open, close string, p *Poly[T]) {
+	name := open[1 : len(open)-1]
+	if p.isNil() {
+		e.fail(fmt.Errorf("%s: polymorphic value is nil", name))
+		return
+	}
+	tn := p.Value.uciTypeName()
+	if _, ok := concreteTypes[tn]; !ok {
+		e.fail(fmt.Errorf("%s: %s is abstract and cannot be sent", name, tn))
+		return
+	}
+	e.b = append(e.b, '<')
+	e.b = append(e.b, name...)
+	e.b = append(e.b, ` xmlns:xsi="`+xsiNamespace+`" xmlns:uci="`...)
+	e.escape(Namespace)
+	e.b = append(e.b, `" xsi:type="uci:`...)
+	e.escape(tn)
+	e.b = append(e.b, `">`...)
+	any(p.Value).(xmlCodec).encodeXML(e)
+	e.b = append(e.b, close...)
+}
+
+func encPolyOpt[T polyValue](e *encoder, open, close string, p *Poly[T]) {
+	if p != nil {
+		encPoly(e, open, close, p)
+	}
+}
+
+func encPolys[T polyValue](e *encoder, open, close string, ps []Poly[T]) {
+	for i := range ps {
+		encPoly(e, open, close, &ps[i])
+	}
+}
+
+func decPoly[T polyValue](d *decoder, p *Poly[T]) {
+	name, elem := d.xsiType, d.local
+	if name == "" {
+		d.fail(fmt.Errorf("%s: missing xsi:type on polymorphic element", elem))
+		return
+	}
+	if _, local, ok := strings.Cut(name, ":"); ok {
+		name = local
+	}
+	ctor, ok := concreteTypes[name]
+	if !ok {
+		d.fail(fmt.Errorf("%s: xsi:type %q is unknown or was not generated", elem, name))
+		return
+	}
+	v := ctor()
+	t, ok := v.(T)
+	if !ok {
+		d.fail(fmt.Errorf("%s: xsi:type %q is not allowed here", elem, name))
+		return
+	}
+	decodeChildren(d, v.(xmlCodec))
+	if d.err == nil {
+		p.Value = t
+	}
+}
+
+func decPolyOpt[T polyValue](d *decoder, p **Poly[T]) {
+	if *p == nil {
+		*p = new(Poly[T])
+	}
+	decPoly(d, *p)
+}
+
+func decPolys[T polyValue](d *decoder, p *[]Poly[T]) {
+	*p = append(*p, Poly[T]{})
+	decPoly(d, &(*p)[len(*p)-1])
+}

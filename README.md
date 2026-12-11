@@ -64,6 +64,7 @@ ucigen sample -schema "$SCHEMA" -message PositionReport -variant 1
 | `-exclude-types` | Glob patterns of complex types to prune; repeatable |
 | `-prune-file` | File of `-exclude-types` patterns, `#` comments allowed |
 | `-index` | Write `TYPES.txt`, a one-line-per-field index of the package |
+| `-codec` | Generate `codec.go`, the fast XML encoder and decoder; default `true` |
 | `-preset` | `llm` sets `-docs=none -max-enum-consts=40 -index` unless those flags are given |
 
 Keep the message list in a file and regenerate the whole package when it changes. Types are shared across messages, so separate runs into the same package would collide.
@@ -112,7 +113,16 @@ Measured on `OpZone,Entity` (UCI 2.6, 560 types):
 | `-preset=llm -validate=none` | 4,392 lines, 162 KB | 4,663 lines, 171 KB |
 | `-preset=llm -validate=none` + 11 prune patterns (360 types) | 2,213 lines, 82 KB | 2,520 lines, 91 KB |
 
-Validation code and large code lists sit in their own files, so a harness can hide `validate.go` and `codelists.go` from a model and still show it the types.
+Validation code, the XML codec and large code lists sit in their own files. A harness can hide them from a model and still show it the types:
+
+```
+# .aiignore, or your harness's equivalent
+**/uci/codec.go
+**/uci/validate.go
+**/uci/codelists.go
+```
+
+`codec.go` is the largest of the three, about 1.5x the size of the type files. `-codec=false` omits it and falls back to `encoding/xml`, for tools that cannot exclude files.
 
 Pruning replaces a field's generated type with `RawXML`, which keeps the element's attributes and content. A decoded message re-encodes with the same elements, text and `xsi:type`s, so pruning loses no data, but the pruned content is untyped. Only optional fields and choice branches can be pruned. `gen` fails if a pattern hits a required field, or matches no complex type in the closure.
 
@@ -125,6 +135,7 @@ Pruning replaces a field's generated type with `RawXML`, which keeps the element
 | `simple.go` | Named simple types, enum constants, facet checks |
 | `codelists.go` | Constants of enums with more than 50 values, such as country codes |
 | `validate.go` | `Validate()` methods, enum value tables, `ValidationError` and helpers |
+| `codec.go` | Generated XML encoder and decoder: `EncodeMessage`, `AppendMessage`, and the decoder behind `DecodeMessage` |
 | `poly.go` | Interfaces and the `xsi:type` registry for polymorphic slots |
 | `runtime.go` | `DecodeMessage`, `Poly`, `Ptr`, `RawXML` and helpers |
 | `TYPES.txt` | With `-index`: every struct and its fields, one line each |
@@ -181,6 +192,8 @@ if err := msg.Validate(); err != nil {
 data, err := xml.Marshal(msg)
 ```
 
+`uci.EncodeMessage(msg)` returns the same bytes as `xml.Marshal(msg)`, about 10x faster. `uci.AppendMessage(buf, msg)` appends to a buffer you reuse.
+
 Receiving:
 
 ```go
@@ -209,6 +222,24 @@ if t, ok := filter.FilterArea[0].Value.(*uci.TrackingOpZoneFilterAreaType); ok {
 }
 ```
 
+## Serialization speed
+
+`codec.go` holds an encoder and decoder generated for each type, so neither uses reflection. Encoding appends straight to a byte slice. Decoding scans one string copy of the input, and decoded strings share that copy instead of being allocated one by one. Both match `encoding/xml` exactly. The tests decode every sample both ways and compare with `reflect.DeepEqual`, and compare encoded output byte for byte.
+
+Measured on an Apple M-series machine with Go 1.26, against `encoding/xml` on the same generated types:
+
+| Message (sample size) | Decode, `encoding/xml` | Decode, codec | Encode, `encoding/xml` | Encode, codec |
+|---|---|---|---|---|
+| `Entity` (75 KB) | 1,020 µs | 78 µs (13x) | 188 µs | 21 µs (9x) |
+| `OpZone` (9 KB) | 125 µs | 9.1 µs (14x) | 23 µs | 2.3 µs (10x) |
+| `PositionReport` (5 KB) | 73 µs | 5.2 µs (14x) | 13 µs | 1.4 µs (10x) |
+
+Decoding allocates about 15x less and encoding allocates once. Tokenizing takes about half the decode time and float formatting about half the encode time, so further large gains are unlikely without changing the output.
+
+```sh
+UCIGEN_BENCH=$PWD/bench.txt UCIGEN_BENCH_COUNT=6 go test ./internal/e2e -run Benchmarks -v
+```
+
 ## Testing
 
 ```sh
@@ -225,7 +256,7 @@ The end-to-end tests use the schema zip from the submodule and skip when it is m
 5. Check the output with `xmllint`
 6. Compare input and output element by element
 
-The main runs use `Entity,PositionReport,OpZone` plus API tests from `testdata/api_test.go.txt`, and all 725 messages with 1,450 samples. Further runs cover compact docs, and a lean package with pruned subtrees that decodes samples built from the full closure. `xmllint` ships with macOS; the XSD checks are skipped if it is missing.
+The main runs use `Entity,PositionReport,OpZone` plus API tests from `testdata/api_test.go.txt`, and all 725 messages with 1,450 samples. Further runs cover compact docs, and a lean package with pruned subtrees that decodes samples built from the full closure. Every run also checks the generated codec against `encoding/xml`, and `testdata/codec_test.go.txt` adds inputs the samples lack: CRLF line endings, entities, CDATA, comments, prefixes and malformed documents. `xmllint` ships with macOS; the XSD checks are skipped if it is missing.
 
 ## Limitations
 
@@ -233,6 +264,7 @@ The main runs use `Entity,PositionReport,OpZone` plus API tests from `testdata/a
 - `xsi:type` is honored only on elements whose declared type is abstract. When a derived type is sent in place of a concrete base, the derived-only fields are dropped on decode.
 - The decoder accepts elements in any order and ignores unknown elements. Marshaling always writes schema order.
 - `dateTime`, `time` and `duration` stay strings. Only their schema patterns are checked.
+- Strings decoded by `DecodeMessage` share memory with one copy of the input, so a message keeps that copy alive. The decoder does not reject control characters in text, which `encoding/xml` does.
 - By default Go writes infinite floats as `+Inf`, which is not valid `xs:double` (`INF`). `-float-format=plain` writes `INF`.
 - `RawXML` writes namespace declarations on each element it holds, so its output is longer than the input, but equivalent.
 - A field typed `MessageType` (an embedded message) accepts only the messages in the generated set.

@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/xml"
+{{- if not .Codec}}
 	"errors"
+{{- end}}
 	"fmt"
+{{- if not .Codec}}
 	"io"
+{{- end}}
 {{- if .FloatPlain}}
 	"math"
 	"strconv"
@@ -23,6 +27,10 @@ type Message interface {
 {{- if .Validate}}
 	Validate() error
 {{- end}}
+{{- if .Codec}}
+	encodeRoot(e *encoder)
+	decodeRoot(d *decoder, space string)
+{{- end}}
 }
 
 // NewMessage returns a new, empty message of the named type, or nil if the
@@ -34,7 +42,7 @@ func NewMessage(name string) Message {
 	return nil
 }
 
-// DecodeMessage decodes one XML message of any generated type. It does not
+{{if not .Codec}}// DecodeMessage decodes one XML message of any generated type. It does not
 // validate the result; call Validate for that.
 func DecodeMessage(data []byte) (Message, error) {
 	d := xml.NewDecoder(bytes.NewReader(data))
@@ -64,6 +72,7 @@ func DecodeMessage(data []byte) (Message, error) {
 	}
 }
 
+{{end}}
 // Ptr returns a pointer to v, for setting optional fields.
 func Ptr[T any](v T) *T { return &v }
 

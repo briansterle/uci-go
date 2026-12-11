@@ -1,0 +1,74 @@
+package uci_test
+
+// Copied into a generated package by TestBenchmarks. SAMPLES points at the
+// sample XML directory. "std" runs encoding/xml on the generated types, which
+// is how the package serialized before it had generated codecs.
+
+import (
+	"encoding/xml"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"rt/uci"
+)
+
+type sampleFile struct {
+	name string
+	data []byte
+	msg  uci.Message
+}
+
+func samples(b *testing.B) []sampleFile {
+	files, _ := filepath.Glob(filepath.Join(os.Getenv("SAMPLES"), "*.xml"))
+	if len(files) == 0 {
+		b.Fatal("no samples")
+	}
+	var out []sampleFile
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			b.Fatal(err)
+		}
+		name := strings.TrimSuffix(filepath.Base(f), ".xml")
+		m := uci.NewMessage(strings.Split(name, "-")[0])
+		if err := xml.Unmarshal(data, m); err != nil {
+			b.Fatal(err)
+		}
+		out = append(out, sampleFile{name, data, m})
+	}
+	return out
+}
+
+func BenchmarkDecode(b *testing.B) {
+	for _, s := range samples(b) {
+		b.Run("std/"+s.name, func(b *testing.B) {
+			msgName := s.msg.MessageName()
+			b.SetBytes(int64(len(s.data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				m := uci.NewMessage(msgName)
+				if err := xml.Unmarshal(s.data, m); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		benchFastDecode(b, s)
+	}
+}
+
+func BenchmarkEncode(b *testing.B) {
+	for _, s := range samples(b) {
+		b.Run("std/"+s.name, func(b *testing.B) {
+			b.SetBytes(int64(len(s.data)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := xml.Marshal(s.msg); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		benchFastEncode(b, s)
+	}
+}

@@ -22,6 +22,11 @@ var runtimeSrc string
 //go:embed validate.go.tmpl
 var validateSrc string
 
+//go:embed codec.go.tmpl
+var codecSrc string
+
+var codecTmpl = template.Must(template.New("codec").Parse(codecSrc))
+
 var runtimeTmpl = template.Must(template.New("runtime").Parse(runtimeSrc))
 
 // DocMode selects how much of the schema annotations become Go comments.
@@ -66,6 +71,10 @@ type Config struct {
 
 	// Index adds TYPES.txt, a one-line-per-field index of the package.
 	Index bool
+
+	// NoCodec omits codec.go, the generated XML encoder and decoder.
+	// DecodeMessage then uses encoding/xml, and EncodeMessage is absent.
+	NoCodec bool
 }
 
 // codeListMin is the enum size from which constants go to codelists.go.
@@ -170,6 +179,13 @@ func Generate(s *xsd.Schema, set *Set, cfg Config) (map[string][]byte, error) {
 		g.valid.p("%s", validateSrc)
 		files["validate.go"] = g.valid
 	}
+	if !cfg.NoCodec {
+		cf, err := g.codecFile()
+		if err != nil {
+			return nil, err
+		}
+		files["codec.go"] = cf
+	}
 	if g.codes.body.Len() == 0 {
 		delete(files, "codelists.go")
 	}
@@ -192,6 +208,7 @@ func Generate(s *xsd.Schema, set *Set, cfg Config) (map[string][]byte, error) {
 		"Validate":   !cfg.NoValidate,
 		"Raw":        len(set.Pruned) > 0,
 		"FloatPlain": cfg.FloatPlain,
+		"Codec":      !cfg.NoCodec,
 	})
 	if err != nil {
 		return nil, err
@@ -257,6 +274,9 @@ func (g *generator) assignNames() {
 	}
 	if g.cfg.FloatPlain {
 		ids = append(ids, "Double", "Float")
+	}
+	if !g.cfg.NoCodec {
+		ids = append(ids, "EncodeMessage", "AppendMessage")
 	}
 	for _, id := range ids {
 		g.claim(id, "the runtime")
@@ -981,4 +1001,111 @@ func (g *generator) polyFile() *goFile {
 	}
 	f.p("}\n")
 	return f
+}
+
+// --- codec.go -------------------------------------------------------------
+
+func (g *generator) codecFile() (*goFile, error) {
+	f := g.newFile()
+	for _, imp := range []string{"encoding", "encoding/xml", "errors", "fmt", "strconv", "strings", "unicode/utf8"} {
+		f.imports[imp] = true
+	}
+	if len(g.set.Pruned) > 0 {
+		f.imports["bytes"] = true
+	}
+	err := codecTmpl.Execute(&f.body, map[string]any{"Raw": len(g.set.Pruned) > 0})
+	if err != nil {
+		return nil, err
+	}
+	f.p("\n")
+
+	for _, m := range g.set.Messages {
+		id, mt := ident(m.Name.Local), g.names[m.Type]
+		f.p("func (x *%s) encodeRoot(e *encoder) {\n\te.openRoot(%q)\n\tx.%s.encodeXML(e)\n\te.close(%q)\n}\n\n", id, m.Name.Local, mt, m.Name.Local)
+		f.p("func (x *%s) decodeRoot(d *decoder, space string) {\n\tx.XMLName = xml.Name{Space: space, Local: %q}\n\tdecodeChildren(d, &x.%s)\n}\n\n", id, m.Name.Local, mt)
+	}
+	for _, t := range g.set.Types {
+		if t.Simple {
+			continue
+		}
+		id := g.names[t]
+		f.p("func (x *%s) encodeXML(e *encoder) {\n", id)
+		if t.Base != nil {
+			f.p("\tx.%s.encodeXML(e)\n", g.embed[t])
+		}
+		for _, fl := range t.Fields {
+			kind, _, shape := g.codecKind(t, fl)
+			arg := "x." + ident(fl.Name)
+			if shape == "" && (kind == "Elem" || kind == "Poly" || kind == "Raw") {
+				arg = "&" + arg
+			}
+			f.p("\tenc%s%s(e, %q, %q, %s)\n", kind, shape, "<"+fl.Name+">", "</"+fl.Name+">", arg)
+		}
+		f.p("}\n\n")
+
+		f.p("func (x *%s) decodeField(d *decoder, name string) bool {\n", id)
+		fallback := "false"
+		if t.Base != nil {
+			fallback = "x." + g.embed[t] + ".decodeField(d, name)"
+		}
+		if len(t.Fields) == 0 {
+			f.p("\treturn %s\n}\n\n", fallback)
+			continue
+		}
+		f.p("\tswitch name {\n")
+		for _, fl := range t.Fields {
+			_, kind, shape := g.codecKind(t, fl)
+			f.p("\tcase %q:\n\t\tdec%s%s(d, &x.%s)\n", fl.Name, kind, shape, ident(fl.Name))
+		}
+		f.p("\tdefault:\n\t\treturn %s\n\t}\n\treturn true\n}\n\n", fallback)
+	}
+	return f, nil
+}
+
+// codecKind names the runtime helpers that encode and decode a field, and
+// the shape suffix: "" for a required value, "Opt" for a pointer, "s" for a
+// slice.
+func (g *generator) codecKind(t *xsd.Type, f *xsd.Field) (enc, dec, shape string) {
+	switch {
+	case f.IsList():
+		shape = "s"
+	case f.Min == 0 || t.Compositor == xsd.CompChoice:
+		shape = "Opt"
+	}
+	switch {
+	case g.set.IsRaw(f):
+		return "Raw", "Raw", shape
+	case f.Type != nil && g.set.IsSlot(f.Type):
+		return "Poly", "Poly", shape
+	case f.Type != nil && !f.Type.Simple:
+		return "Elem", "Elem", shape
+	}
+	b := rootBuiltin(f)
+	var kind string
+	switch b {
+	case "string", "dateTime", "duration", "time":
+		kind = "Str"
+	case "boolean":
+		kind = "Bool"
+	case "long", "int", "short", "byte":
+		kind = "Int"
+	case "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte":
+		kind = "Uint"
+	case "double":
+		kind = "Float64"
+	case "float":
+		kind = "Float32"
+	case "hexBinary":
+		kind = "Text"
+	}
+	enc, dec = kind, kind
+	_, isDefault := g.defaults[f]
+	if b == "hexBinary" || g.cfg.FloatPlain && isFloat(b) {
+		enc = "Text"
+	}
+	ws := f.Type != nil && f.Type.Builtin == "string" && f.Type.WhiteSpace() != "preserve"
+	if b == "hexBinary" || isDefault || ws {
+		dec = "Text"
+	}
+	return enc, dec, shape
 }

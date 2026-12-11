@@ -1,0 +1,6 @@
+package uci_test
+
+import "testing"
+
+func benchFastDecode(*testing.B, sampleFile) {}
+func benchFastEncode(*testing.B, sampleFile) {}

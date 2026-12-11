@@ -1,0 +1,33 @@
+package uci_test
+
+import (
+	"testing"
+
+	"rt/uci"
+)
+
+func benchFastDecode(b *testing.B, s sampleFile) {
+	b.Run("fast/"+s.name, func(b *testing.B) {
+		b.SetBytes(int64(len(s.data)))
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := uci.DecodeMessage(s.data); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func benchFastEncode(b *testing.B, s sampleFile) {
+	b.Run("fast/"+s.name, func(b *testing.B) {
+		b.SetBytes(int64(len(s.data)))
+		b.ReportAllocs()
+		buf := make([]byte, 0, 1<<17)
+		for b.Loop() {
+			var err error
+			if buf, err = uci.AppendMessage(buf[:0], s.msg); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
